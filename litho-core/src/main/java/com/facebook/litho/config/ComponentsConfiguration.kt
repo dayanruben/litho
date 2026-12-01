@@ -46,6 +46,19 @@ internal constructor(
      * that also releases seen items as they leave the screen. See [GapWorkerMode].
      */
     @JvmField val gapWorkerMode: GapWorkerMode = GapWorkerMode.OFF,
+    /**
+     * How many off-screen items this tree may queue for the gap worker to release in spare frame
+     * time, instead of releasing them inside the scroll; past that the oldest is released at once.
+     * `0` releases every item at once. Applies to the gap worker modes that unmount incrementally.
+     * Null uses the process-wide `IncrementalMountExtensionConfigs.maxPendingOffscreenReleases`.
+     */
+    @JvmField val maxPendingOffscreenReleases: Int? = null,
+    /**
+     * When true, the gap worker keeps up with this tree's lifecycle: layouts, its own asks, the
+     * tree leaving and coming back on screen, detaches and the hosts its releases leave empty. Only
+     * matters with a [gapWorkerMode] other than OFF; the commits that use it describe each part.
+     */
+    @JvmField val gapWorkerTracksTreeLifecycle: Boolean = false,
     /** The handler [ComponentTree] will be used to run the pre-allocation process */
     @JvmField val preAllocationHandler: PreAllocationHandler? = null,
     /** Whether the [com.facebook.rendercore.MountState] can be mounted using incremental mount. */
@@ -104,6 +117,20 @@ internal constructor(
         PrimitiveRecyclerBinderStrategy.DEFAULT,
     /** What a LithoView using this configuration unmounts when it is detached from the window. */
     @JvmField val unmountOnDetach: UnmountOnDetach = UnmountOnDetach.Never,
+    /**
+     * When true, a visible-bounds request on this tree means what its caller meant, in every gap
+     * worker mode:
+     * - A mount with an empty rect that only premounts what is excluded from incremental mount
+     *   never unmounts anything. That is `MountHelper.requestMount`, which `RecyclerBinder` runs at
+     *   every bind, and the mount that registers the tree for premount. Without it, rebinding an
+     *   attached row in `GapWorkerMode.OFF` unmounts what it shows, and the next layout mounts it
+     *   all again.
+     * - A request that arrives while a `BaseMountingView` is mounting, and is queued until the
+     *   mount ends, is applied with its own rect also when the tree did not change; without it the
+     *   rect is dropped and content entering it stays unmounted. A newer request with a viewport
+     *   replaces the requests still queued.
+     */
+    @JvmField val preciseVisibleBoundsRequests: Boolean = false,
     /**
      * When true, a released [com.facebook.litho.ComponentTree] detaches itself from its
      * [com.facebook.litho.StateUpdaterDelegator], so it can be garbage collected while the
@@ -431,7 +458,11 @@ internal constructor(
      */
     @JvmField var useOwnJobInComponentCoroutineScope: Boolean = false
 
-    /** Apps install [com.facebook.litho.ActivityScopedTreeReleaser] only when this is set. */
+    /**
+     * Apps install [com.facebook.litho.ActivityScopedTreeReleaser] only when this is set, and set
+     * it before installing it: [com.facebook.litho.ComponentTree] checks it before touching the
+     * releaser, so the releaser's class is never loaded when it is off.
+     */
     @JvmField var releaseActivityTreesOnDestroy: Boolean = false
 
     /** Section handles held by product code hold their SectionTree weakly. */
@@ -747,6 +778,16 @@ internal constructor(
       config = config.copy(gapWorkerMode = mode)
     }
 
+    /** See [ComponentsConfiguration.maxPendingOffscreenReleases]. */
+    fun maxPendingOffscreenReleases(maxPending: Int?): Builder = apply {
+      config = config.copy(maxPendingOffscreenReleases = maxPending)
+    }
+
+    /** See [ComponentsConfiguration.gapWorkerTracksTreeLifecycle]. */
+    fun gapWorkerTracksTreeLifecycle(enabled: Boolean): Builder = apply {
+      config = config.copy(gapWorkerTracksTreeLifecycle = enabled)
+    }
+
     fun componentHostPoolingPolicy(poolingPolicy: PoolingPolicy): Builder = apply {
       config = config.copy(componentHostPoolingPolicy = poolingPolicy)
     }
@@ -793,6 +834,11 @@ internal constructor(
 
     fun unmountOnDetach(unmountOnDetach: UnmountOnDetach): Builder = apply {
       config = config.copy(unmountOnDetach = unmountOnDetach)
+    }
+
+    /** See [ComponentsConfiguration.preciseVisibleBoundsRequests]. */
+    fun preciseVisibleBoundsRequests(enabled: Boolean): Builder = apply {
+      config = config.copy(preciseVisibleBoundsRequests = enabled)
     }
 
     fun detachStateUpdaterOnTreeRelease(enabled: Boolean): Builder = apply {

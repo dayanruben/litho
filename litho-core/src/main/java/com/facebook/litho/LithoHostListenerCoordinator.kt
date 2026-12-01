@@ -24,6 +24,7 @@ import com.facebook.litho.animation.StyleTransitionProperty
 import com.facebook.rendercore.MountDelegateTarget
 import com.facebook.rendercore.extensions.ExtensionState
 import com.facebook.rendercore.extensions.VisibleBoundsCallbacks
+import com.facebook.rendercore.incrementalmount.EmptyVisibleRectIntent
 import com.facebook.rendercore.incrementalmount.GapWorkerMode
 import com.facebook.rendercore.incrementalmount.IncrementalMountExtension
 import com.facebook.rendercore.incrementalmount.IncrementalMountExtension.IncrementalMountExtensionState
@@ -117,14 +118,34 @@ class LithoHostListenerCoordinator(private val mountDelegateTarget: MountDelegat
     endNotifyVisibleBoundsChangedSection()
   }
 
-  internal fun enableIncrementalMount(mode: GapWorkerMode) {
-    // A reused LithoView keeps its first mode until unmountAllItems drops this coordinator.
-    if (incrementalMountExtensionState != null) {
-      return
-    }
+  /**
+   * Registers incremental mount in [mode] and gives it the tree's settings. A reused LithoView
+   * keeps its first mode until unmountAllItems drops this coordinator, but the settings follow the
+   * tree it mounts now.
+   */
+  @Suppress("DEPRECATION") // registerMountExtension is kept for Litho's own extensions, as here.
+  internal fun enableIncrementalMount(
+      mode: GapWorkerMode,
+      maxPendingOffscreenReleases: Int? = null,
+      gapWorkerTracksTreeLifecycle: Boolean = false,
+  ) {
+    val extensionState =
+        incrementalMountExtensionState
+            ?: mountDelegateTarget
+                .registerMountExtension(IncrementalMountExtension.getInstance(mode))
+                .also { registered -> incrementalMountExtensionState = registered }
+    IncrementalMountExtension.setTreeSettings(
+        extensionState,
+        maxPendingOffscreenReleases,
+        gapWorkerTracksTreeLifecycle,
+    )
+  }
 
-    incrementalMountExtensionState =
-        mountDelegateTarget.registerMountExtension(IncrementalMountExtension.getInstance(mode))
+  /** See [IncrementalMountExtension.onRootAttachedToWindow]. */
+  internal fun onRootAttachedToWindow() {
+    incrementalMountExtensionState?.let { extensionState ->
+      IncrementalMountExtension.onRootAttachedToWindow(extensionState)
+    }
   }
 
   internal fun disableIncrementalMount() {
@@ -138,6 +159,17 @@ class LithoHostListenerCoordinator(private val mountDelegateTarget: MountDelegat
     )
 
     incrementalMountExtensionState = null
+  }
+
+  /**
+   * Says what an empty rect means to the passes that follow, until it is set back to
+   * [EmptyVisibleRectIntent.UNSPECIFIED]; see
+   * [IncrementalMountExtension.setEmptyVisibleRectIntent].
+   */
+  internal fun setEmptyVisibleRectIntent(emptyVisibleRectIntent: EmptyVisibleRectIntent) {
+    incrementalMountExtensionState?.let { extensionState ->
+      IncrementalMountExtension.setEmptyVisibleRectIntent(extensionState, emptyVisibleRectIntent)
+    }
   }
 
   internal fun enableVisibilityProcessing(lithoView: BaseMountingView) {
