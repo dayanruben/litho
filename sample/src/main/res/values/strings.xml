@@ -40,6 +40,21 @@
     <item quantity="one" description="Screen reader text for a badge counting one new item. %d is the count."><xliff:g id="count" example="1">%d</xliff:g> new item</item>
     <item quantity="other" description="Screen reader text for a badge counting two or more new items. %d is the count."><xliff:g id="count" example="3">%d</xliff:g> new items</item>
   </plurals>
+  <plurals name="custom_layout_reactions" description="Screen reader text for a pill on a comment showing reaction emoji and how many people reacted. %d is the number of reactions.">
+    <item quantity="one" description="Screen reader text for a pill showing one reaction to a comment. %d is the count."><xliff:g id="count" example="1">%d</xliff:g> reaction</item>
+    <item quantity="other" description="Screen reader text for a pill showing two or more reactions to a comment. %d is the count."><xliff:g id="count" example="24">%d</xliff:g> reactions</item>
+  </plurals>
+  <string name="custom_layout_table_item" description="Header of the column of item names in an order summary table">Item</string>
+  <string name="custom_layout_table_quantity" description="Header, abbreviated, of the column of how many of each item were ordered in an order summary table">Qty</string>
+  <string name="custom_layout_table_price" description="Header of the column of each item's price for one, in an order summary table">Price</string>
+  <string name="custom_layout_table_total" description="Header of the column of each item's price times its quantity, in an order summary table">Total</string>
+  <string name="custom_layout_table_order_total" description="Label of the last row of an order summary table, which shows the amount for the whole order">Order total</string>
+  <string name="custom_layout_photo_angel_of_the_north" description="Screen reader text for a photo of the Angel of the North, a large steel sculpture of an angel in Gateshead, England">Angel of the North</string>
+  <string name="custom_layout_photo_eilean_donan" description="Screen reader text for a photo of Eilean Donan, a castle on a small island in the Scottish Highlands">Eilean Donan Castle</string>
+  <string name="custom_layout_photo_radcliffe_camera" description="Screen reader text for a photo of the Radcliffe Camera, a round domed library building in Oxford, England">Radcliffe Camera</string>
+  <string name="custom_layout_photo_st_michaels_mount" description="Screen reader text for a photo of St Michael's Mount, a tidal island with a castle in Cornwall, England">St Michael\'s Mount</string>
+  <string name="custom_layout_photo_glenfinnan_viaduct" description="Screen reader text for a photo of a steam train crossing the Glenfinnan Viaduct, a curved railway bridge in the Scottish Highlands">Glenfinnan Viaduct</string>
+  <string name="custom_layout_photo_giants_causeway" description="Screen reader text for a photo of the Giant's Causeway, a coast of hexagonal basalt columns in Northern Ireland">Giant\'s Causeway</string>
   <string name="litho_sample_animation_content_overview_label" description="Tab label for the overview page in the Litho AnimatedContent animation sample">Overview</string>
   <string name="litho_sample_animation_content_pipeline_label" description="Tab label for the pipeline page in the Litho AnimatedContent animation sample">Pipeline</string>
   <string name="litho_sample_animation_content_review_label" description="Tab label for the review page in the Litho AnimatedContent animation sample">Review</string>

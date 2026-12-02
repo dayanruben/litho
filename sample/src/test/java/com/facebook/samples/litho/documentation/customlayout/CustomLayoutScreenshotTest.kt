@@ -157,6 +157,142 @@ class CustomLayoutScreenshotTest {
       BadgeOverlayLayoutExample(),
   )
 
+  @Test
+  fun `collage, wide`() = assertMatchesGolden(
+      "custom-layout-collage-wide.png",
+      296,
+      LayoutDirection.LTR,
+      CollageLayoutExample(),
+  )
+
+  @Test
+  fun `collage, narrow`() = assertMatchesGolden(
+      "custom-layout-collage-narrow.png",
+      180,
+      LayoutDirection.LTR,
+      CollageLayoutExample(),
+  )
+
+  @Test
+  fun `collage, narrow, right to left`() = assertMatchesGolden(
+      "custom-layout-collage-narrow-rtl.png",
+      180,
+      LayoutDirection.RTL,
+      CollageLayoutExample(),
+  )
+
+  @Test
+  fun `attachment grid, one photo`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-1.png",
+      296,
+      LayoutDirection.LTR,
+      AttachmentGridLayoutExample(1),
+  )
+
+  @Test
+  fun `attachment grid, two photos`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-2.png",
+      296,
+      LayoutDirection.LTR,
+      AttachmentGridLayoutExample(2),
+  )
+
+  @Test
+  fun `attachment grid, three photos`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-3.png",
+      296,
+      LayoutDirection.LTR,
+      AttachmentGridLayoutExample(3),
+  )
+
+  @Test
+  fun `attachment grid, three photos, right to left`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-3-rtl.png",
+      296,
+      LayoutDirection.RTL,
+      AttachmentGridLayoutExample(3),
+  )
+
+  @Test
+  fun `attachment grid, four photos`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-4.png",
+      296,
+      LayoutDirection.LTR,
+      AttachmentGridLayoutExample(4),
+  )
+
+  @Test
+  fun `attachment grid, six photos`() = assertMatchesGolden(
+      "custom-layout-attachment-grid-6.png",
+      296,
+      LayoutDirection.LTR,
+      AttachmentGridLayoutExample(6),
+  )
+
+  @Test
+  fun `comment reaction, short`() = assertMatchesGolden(
+      "custom-layout-comment-reaction-short.png",
+      296,
+      LayoutDirection.LTR,
+      CommentReactionLayoutExample(CommentLength.SHORT),
+  )
+
+  @Test
+  fun `comment reaction, long`() = assertMatchesGolden(
+      "custom-layout-comment-reaction-long.png",
+      296,
+      LayoutDirection.LTR,
+      CommentReactionLayoutExample(CommentLength.LONG),
+  )
+
+  @Test
+  fun `comment reaction, long, narrow`() = assertMatchesGolden(
+      "custom-layout-comment-reaction-long-narrow.png",
+      180,
+      LayoutDirection.LTR,
+      CommentReactionLayoutExample(CommentLength.LONG),
+  )
+
+  @Test
+  fun `comment reaction, medium, right to left`() = assertMatchesGolden(
+      "custom-layout-comment-reaction-medium-rtl.png",
+      296,
+      LayoutDirection.RTL,
+      CommentReactionLayoutExample(CommentLength.MEDIUM),
+  )
+
+  @Test
+  fun `profile header, wide`() = assertMatchesGolden(
+      "custom-layout-profile-header-wide.png",
+      296,
+      LayoutDirection.LTR,
+      ProfileHeaderLayoutExample(),
+  )
+
+  @Test
+  fun `profile header, narrow`() = assertMatchesGolden(
+      "custom-layout-profile-header-narrow.png",
+      180,
+      LayoutDirection.LTR,
+      ProfileHeaderLayoutExample(),
+  )
+
+  @Test
+  fun `table, wide`() = assertMatchesGolden(
+      "custom-layout-table-wide.png",
+      296,
+      LayoutDirection.LTR,
+      TableLayoutExample(),
+  )
+
+  @Test
+  fun `table, narrow`() = assertMatchesGolden(
+      "custom-layout-table-narrow.png",
+      180,
+      LayoutDirection.LTR,
+      TableLayoutExample(),
+  )
+
   /**
    * Renders [sample] exactly [widthDp] wide in [direction], on white with an 8 dp margin, and
    * compares it with the golden [fileName], or records it there in record mode.

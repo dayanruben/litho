@@ -19,17 +19,24 @@ package com.facebook.samples.litho
 import android.content.Context
 import android.content.Intent
 import com.facebook.litho.Component
+import com.facebook.litho.config.ComponentsConfiguration
 import com.facebook.litho.sections.SectionContext
 import com.facebook.litho.sections.widget.RecyclerCollectionComponent
 import com.facebook.litho.widget.ComponentCreator
 import com.facebook.samples.litho.common.playground.PlaygroundComponent
 import com.facebook.samples.litho.documentation.customlayout.ActionBarLayoutExample
 import com.facebook.samples.litho.documentation.customlayout.AlignedColumnLayoutExample
+import com.facebook.samples.litho.documentation.customlayout.AttachmentGridLayoutExample
 import com.facebook.samples.litho.documentation.customlayout.BadgeOverlayLayoutExample
+import com.facebook.samples.litho.documentation.customlayout.CollageLayoutExample
+import com.facebook.samples.litho.documentation.customlayout.CommentLength
+import com.facebook.samples.litho.documentation.customlayout.CommentReactionLayoutExample
 import com.facebook.samples.litho.documentation.customlayout.CustomLayoutDemo
 import com.facebook.samples.litho.documentation.customlayout.EqualSplitLayoutExample
 import com.facebook.samples.litho.documentation.customlayout.FacepileLayoutExample
 import com.facebook.samples.litho.documentation.customlayout.FlowRowLayoutExample
+import com.facebook.samples.litho.documentation.customlayout.ProfileHeaderLayoutExample
+import com.facebook.samples.litho.documentation.customlayout.TableLayoutExample
 import com.facebook.samples.litho.integration.actionhandler.ActionHandlerComponent
 import com.facebook.samples.litho.integration.dataflow.DataFlowComponent
 import com.facebook.samples.litho.integration.listpagination.PaginatedGridComponent
@@ -123,6 +130,7 @@ import com.facebook.samples.litho.kotlin.canvas.SimpleImageViewExamplePrimitiveC
 import com.facebook.samples.litho.kotlin.collection.ChangeableItemsCollectionKComponent
 import com.facebook.samples.litho.kotlin.collection.ChildGroupsCollectionKComponent
 import com.facebook.samples.litho.kotlin.collection.CollectionKComponent
+import com.facebook.samples.litho.kotlin.collection.CommentThreadsCollectionKComponent
 import com.facebook.samples.litho.kotlin.collection.DepsCollectionKComponent
 import com.facebook.samples.litho.kotlin.collection.FriendsCollectionKComponent
 import com.facebook.samples.litho.kotlin.collection.GridCollectionExample
@@ -192,6 +200,9 @@ import com.facebook.samples.litho.onboarding.model.UserStories
 import com.facebook.samples.litho.playground.HostPlaygroundActivity
 import com.facebook.samples.litho.playground.SaveableStatePlaygroundActivity
 import com.facebook.samples.litho.playground.XMLPlaygroundActivity
+
+private val CHILD_GROUPS_CONFIG: ComponentsConfiguration =
+    ComponentsConfiguration.create().enableLazyListChildGroups(true).build()
 
 class Demos {
   companion object {
@@ -463,6 +474,12 @@ class Demos {
                         SingleDemo(
                             name = "Child Groups",
                             component = ChildGroupsCollectionKComponent(),
+                            componentsConfiguration = CHILD_GROUPS_CONFIG,
+                        ),
+                        SingleDemo(
+                            name = "Comment Threads",
+                            component = CommentThreadsCollectionKComponent(),
+                            componentsConfiguration = CHILD_GROUPS_CONFIG,
                         ),
                         SingleDemo(name = "Friends", component = FriendsCollectionKComponent()),
                         SingleDemo(
@@ -620,6 +637,73 @@ class Demos {
                                             "over the avatar. Unbounded: the row is as wide as its " +
                                             "content.",
                                     sample = BadgeOverlayLayoutExample(),
+                                ),
+                        ),
+                        SingleDemo(
+                            name = "Collage",
+                            component =
+                                CustomLayoutDemo(
+                                    caption =
+                                        "Narrow the width: the photos regroup so every row fills " +
+                                            "it. Unbounded: every photo is one row. Photos: " +
+                                            "Wikimedia Commons contributors, CC BY-SA.",
+                                    sample = CollageLayoutExample(),
+                                ),
+                        ),
+                        SingleDemo(
+                            name = "Attachment Grid",
+                            component =
+                                CustomLayoutDemo(
+                                    caption =
+                                        "Pick how many photos: one fills the width, two sit side " +
+                                            "by side, three share a row, four make a 2×2 grid, " +
+                                            "and the rest are counted on the fourth. Every slot " +
+                                            "is the same square, and each photo is cropped to " +
+                                            "fill it.",
+                                    samples =
+                                        listOf(1, 2, 3, 4, 6).map { count ->
+                                          "$count" to AttachmentGridLayoutExample(count)
+                                        },
+                                    samplesTitle = "Photos",
+                                    selectedSample = 2,
+                                ),
+                        ),
+                        SingleDemo(
+                            name = "Comment Reaction",
+                            component =
+                                CustomLayoutDemo(
+                                    caption =
+                                        "Pick a comment and narrow the width: the bubble wraps " +
+                                            "its text, and the reaction stays on the bubble's " +
+                                            "bottom-end corner. RTL: it moves to the bottom-left.",
+                                    samples =
+                                        CommentLength.entries.map { length ->
+                                          length.label to CommentReactionLayoutExample(length)
+                                        },
+                                    samplesTitle = "Comment",
+                                    selectedSample = 1,
+                                ),
+                        ),
+                        SingleDemo(
+                            name = "Profile Header",
+                            component =
+                                CustomLayoutDemo(
+                                    caption =
+                                        "Narrow or widen the width: the cover keeps its shape, so " +
+                                            "its height changes, and the avatar stays centred on " +
+                                            "the cover's bottom edge, half over the cover.",
+                                    sample = ProfileHeaderLayoutExample(),
+                                ),
+                        ),
+                        SingleDemo(
+                            name = "Table",
+                            component =
+                                CustomLayoutDemo(
+                                    caption =
+                                        "Each column is as wide as its widest cell, measured by " +
+                                            "the layout. Narrow the width: the table keeps its " +
+                                            "size, and the box scrolls sideways as well as down.",
+                                    sample = TableLayoutExample(),
                                 ),
                         ),
                     ),
@@ -1109,17 +1193,20 @@ class Demos {
     val klass: Class<*>?
     val componentCreator: ComponentCreator?
     val component: Component?
+    val componentsConfiguration: ComponentsConfiguration?
 
     internal constructor(
         name: String,
         klass: Class<*>? = null,
         component: Component? = null,
+        componentsConfiguration: ComponentsConfiguration? = null,
         componentCreator: ComponentCreator? = null,
     ) {
       this.name = name
       this.klass = klass
       this.componentCreator = componentCreator
       this.component = component
+      this.componentsConfiguration = componentsConfiguration
     }
 
     private val activityClass: Class<*>

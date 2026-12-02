@@ -60,7 +60,6 @@ import com.facebook.infer.annotation.ReturnsOwnership;
 import com.facebook.infer.annotation.ThreadConfined;
 import com.facebook.infer.annotation.ThreadSafe;
 import com.facebook.litho.annotations.EventHandlerRebindMode;
-import com.facebook.litho.config.ComponentEqualityMode;
 import com.facebook.litho.config.ComponentsConfiguration;
 import com.facebook.litho.config.LithoDebugConfigurations;
 import com.facebook.litho.debug.DebugInfoReporter;
@@ -131,8 +130,6 @@ public abstract class Component implements Cloneable, Equivalence<Component>, At
   private static final String MISMATCHING_BASE_CONTEXT = "Component:MismatchingBaseContext";
   private static final String NULL_KEY_SET = "Component:NullKeySet";
   private static final AtomicInteger sIdGenerator = new AtomicInteger(1);
-
-  protected static final Object[] EMPTY_ARRAY = new Object[0];
 
   /**
    * @return the globally unique ID associated with {@param type}, creating one if necessary.
@@ -446,22 +443,6 @@ public abstract class Component implements Cloneable, Equivalence<Component>, At
 
   public final String getFullyQualifiedName() {
     return getClass().getName();
-  }
-
-  /**
-   * Returns the list of props declared in this component that will be used to check its equivalence
-   * with other instances of the same component type.
-   *
-   * <p>By default, this method returns <b>null</b>, which signifies that the codegen was not
-   * implemented and hence equality checks should fallback to a different execution path.
-   *
-   * <p><b>Caution:</b> This method should neither be manually invoked nor overridden unless there's
-   * a clear reason for that, as it will typically be generated at compile time, either by the
-   * spec-gen processor or via a Kotlin compiler plugin
-   */
-  @Nullable
-  protected Object[] getProps() {
-    return null;
   }
 
   /**
@@ -964,18 +945,6 @@ public abstract class Component implements Cloneable, Equivalence<Component>, At
       component.setLayoutCreatedInWillRender(resolveContext, newLayoutCreatedInWillRender);
     }
     return willRender;
-  }
-
-  protected static boolean isEfficientEqualityConfigEnabled(Component component) {
-    ComponentEqualityMode mode = ComponentsConfiguration.defaultInstance.componentEqualityMode;
-    switch (mode) {
-      case SPECS:
-        return component instanceof SpecGeneratedComponent;
-      case LAYOUT_SPECS:
-        return component instanceof SpecGeneratedComponent && Component.isLayoutSpec(component);
-      default:
-        return false;
-    }
   }
 
   static boolean isHostSpec(@Nullable Component component) {
@@ -2317,10 +2286,8 @@ public abstract class Component implements Cloneable, Equivalence<Component>, At
 
     /**
      * Ports {@link android.view.View#setStateListAnimator(android.animation.StateListAnimator)}
-     * into components world. However, since the aforementioned view's method is available only on
-     * API 21 and above, calling this method on lower APIs will have no effect. On the legit
-     * versions, on the other hand, calling this method will lead to the component being wrapped
-     * into a view
+     * into components world. Calling this method will lead to the component being wrapped into a
+     * view.
      */
     public T stateListAnimator(@Nullable StateListAnimator stateListAnimator) {
       mComponent.getOrCreateCommonProps().stateListAnimator(stateListAnimator);
@@ -2329,10 +2296,8 @@ public abstract class Component implements Cloneable, Equivalence<Component>, At
 
     /**
      * Ports {@link android.view.View#setStateListAnimator(android.animation.StateListAnimator)}
-     * into components world. However, since the aforementioned view's method is available only on
-     * API 21 and above, calling this method on lower APIs will have no effect. On the legit
-     * versions, on the other hand, calling this method will lead to the component being wrapped
-     * into a view
+     * into components world. Calling this method will lead to the component being wrapped into a
+     * view.
      */
     public T stateListAnimatorRes(@DrawableRes int resId) {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

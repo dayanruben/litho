@@ -28,7 +28,6 @@ import com.facebook.litho.Handle
 import com.facebook.litho.KComponent
 import com.facebook.litho.LithoStartupLogger
 import com.facebook.litho.Style
-import com.facebook.litho.annotations.ExperimentalLithoApi
 import com.facebook.litho.annotations.Hook
 import com.facebook.litho.config.LithoDebugConfigurations
 import com.facebook.litho.debug.DebugInfoReporter
@@ -151,8 +150,17 @@ class LazyCollection(
             onDataBound?.invoke()
           }
         }
+    val allChildGroupRanges = children.childGroupRanges
+    val combinedOnPullToRefresh: (() -> Unit)? =
+        if (allChildGroupRanges?.any { it.onRefresh != null } != true) {
+          onPullToRefresh
+        } else {
+          {
+            onPullToRefresh?.invoke()
+            allChildGroupRanges.dispatchRefresh()
+          }
+        }
     val savesScrollPosition = saveScrollPosition && useNewInfra && !isCircular
-    @OptIn(ExperimentalLithoApi::class)
     val scrollPosition =
         if (savesScrollPosition) {
           useSaveableState(saver = SavedScrollPosition.saver) { SavedScrollPosition() }.value
@@ -288,8 +296,8 @@ class LazyCollection(
           endPadding = endPadding?.toPixels(resourceResolver) ?: 0,
           topPadding = topPadding?.toPixels(resourceResolver) ?: 0,
           bottomPadding = bottomPadding?.toPixels(resourceResolver) ?: 0,
-          pullToRefreshEnabled = onPullToRefresh != null,
-          onPullToRefresh = onPullToRefresh,
+          pullToRefreshEnabled = combinedOnPullToRefresh != null,
+          onPullToRefresh = combinedOnPullToRefresh,
           nestedScrollingEnabled = nestedScrollingEnabled != false,
           scrollBarStyle = scrollBarStyle ?: View.SCROLLBARS_INSIDE_OVERLAY,
           recyclerViewId = recyclerViewId ?: View.NO_ID,
@@ -364,7 +372,7 @@ class LazyCollection(
               }
               .apply { combinedOnDataBound?.let { onDataBound(it) } }
               .onViewportChanged(combinedOnViewportChanged)
-              .onPullToRefresh(onPullToRefresh)
+              .onPullToRefresh(combinedOnPullToRefresh)
               .onDataRendered(combinedOnDataRendered)
               .build()
 
@@ -379,7 +387,7 @@ class LazyCollection(
           .endPaddingPx(endPadding?.toPixels(resourceResolver) ?: 0)
           .topPaddingPx(topPadding?.toPixels(resourceResolver) ?: 0)
           .bottomPaddingPx(bottomPadding?.toPixels(resourceResolver) ?: 0)
-          .pullToRefreshEnabled(onPullToRefresh != null)
+          .pullToRefreshEnabled(combinedOnPullToRefresh != null)
           .nestedScrollingEnabled(nestedScrollingEnabled)
           .scrollBarStyle(scrollBarStyle)
           .recyclerViewId(recyclerViewId)
