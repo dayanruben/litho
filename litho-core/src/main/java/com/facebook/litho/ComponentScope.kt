@@ -65,7 +65,11 @@ private constructor(
    * hook data, so a later `useState` fails and a later `useEffect` is silently lost.
    */
   @ExperimentalLithoApi
-  protected constructor(host: ComponentScope) : this(host.context, host.requireHookState())
+  protected constructor(host: ComponentScope) : this(host.context, host.requireHookState()) {
+    isHosted = true
+  }
+
+  private var isHosted = false
 
   // Shared with every scope created for this render with the hosted constructor. Null while
   // enableLazyListChildGroups is off: this scope then keeps its hook data in the fields below.
@@ -76,8 +80,6 @@ private constructor(
   private var ownedStateContainerField: KStateContainer? = null
   private var transitionDataField: MutableTransitionData? = null
   private var useEffectEntriesField: MutableList<Attachable>? = null
-  private var resolveEffectsField: MutableList<Attachable>? = null
-  private var discardKeyField: Any? = null
   private var visitedHookKeysField: MutableList<HookKey>? = null
   private var currentHookKeyField: HookKey? = null
   private var hookDepthField: Int = 0
@@ -94,8 +96,6 @@ private constructor(
             state.ownedStateContainer = ownedStateContainerField
             state.transitionData = transitionDataField
             state.useEffectEntries = useEffectEntriesField
-            state.resolveEffects = resolveEffectsField
-            state.discardKey = discardKeyField
             state.visitedHookKeys = visitedHookKeysField
             state.currentHookKey = currentHookKeyField
             state.hookDepth = hookDepthField
@@ -118,8 +118,17 @@ private constructor(
   internal val resolveContext: ResolveContext
     get() =
         checkNotNull(_resolveContext) {
-          "ResolveContext not found in scope. Did you forget to call ComponentScope.withResolveContext?"
+          if (isHosted) {
+            HOSTED_SCOPE_OUTSIDE_RENDER
+          } else {
+            "ResolveContext not found in scope. Did you forget to call ComponentScope.withResolveContext?"
+          }
         }
+
+  /** Fails when a hosted scope is used after the render that created it. */
+  internal fun checkHostedScopeInRender() {
+    check(!isHosted || _resolveContext != null) { HOSTED_SCOPE_OUTSIDE_RENDER }
+  }
 
   /**
    * The resolve version inherited from the parent tree's resolve pass.
@@ -177,21 +186,6 @@ private constructor(
     set(value) {
       val state = hookState
       if (state != null) state.useEffectEntries = value else useEffectEntriesField = value
-    }
-
-  internal var resolveEffects: MutableList<Attachable>?
-    get() = hookState.let { if (it != null) it.resolveEffects else resolveEffectsField }
-    set(value) {
-      val state = hookState
-      if (state != null) state.resolveEffects = value else resolveEffectsField = value
-    }
-
-  // Identifies this render's [useOnDiscard] callbacks; recorded on its node.
-  internal var discardKey: Any?
-    get() = hookState.let { if (it != null) it.discardKey else discardKeyField }
-    set(value) {
-      val state = hookState
-      if (state != null) state.discardKey = value else discardKeyField = value
     }
 
   internal var visitedHookKeys: MutableList<HookKey>?
@@ -476,8 +470,6 @@ internal class HookState {
   var ownedStateContainer: KStateContainer? = null
   var transitionData: MutableTransitionData? = null
   var useEffectEntries: MutableList<Attachable>? = null
-  var resolveEffects: MutableList<Attachable>? = null
-  var discardKey: Any? = null
   // Hook keys visited this render, consumed by pruneToVisitedIfNeeded. Used only for membership, so
   // a list works and is cheaper than a set for the few hooks per component. The buffer is borrowed
   // from [VisitedHookKeysPool] and returned in [ComponentScope.withResolveContext].
@@ -547,3 +539,7 @@ private object VisitedHookKeysPool {
     }
   }
 }
+
+private const val HOSTED_SCOPE_OUTSIDE_RENDER =
+    "A hook was called on a hosted ComponentScope after the render that created it. Don't keep a " +
+        "hosted scope beyond that render."

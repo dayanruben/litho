@@ -64,8 +64,18 @@ class LithoRenderer(
       componentsConfig = componentsConfig,
       renderUnitIdGenerator = renderUnitIdGenerator,
   )
-  private val combinedTreePropContainer: TreePropContainer? =
-      mergeTreePropContainersIfNeeded(parentTreePropContainer, treePropContainer)
+  private val treePropsScheduling = componentsConfig.enableTreePropsRenderScheduling
+  private val baseTreePropContainer: TreePropContainer =
+      if (treePropsScheduling) {
+        TreePropContainer.acquire(parentTreePropContainer).apply { putAll(treePropContainer) }
+      } else {
+        mergeTreePropContainersIfNeeded(parentTreePropContainer, treePropContainer)
+      }
+  // The owned effective environment after the first TreeProps change; null uses the legacy base.
+  @GuardedBy("this") private var effectiveRenderTreeProps: TreePropContainer? = null
+  // A rollback may reuse a committed layout but not an older in-flight calculation.
+  @GuardedBy("this") private var firstResolveVersionForTreeProps: Int = 0
+  @GuardedBy("this") private var firstLayoutVersionForTreeProps: Int = 0
   private val treeLifecycleProvider = NestedLithoTreeLifecycleProvider()
   private val lithoTree: LithoTree = LithoTree(
       id = id,
@@ -120,11 +130,6 @@ class LithoRenderer(
   @GuardedBy("layoutFutureLock")
   private val layoutTreeFutures = arrayListOf<LithoLayoutTreeFuture>()
 
-  // The resolve effects of the committed resolve result, and of the trees resolved while laying out
-  // the committed layout.
-  private val committedResolveEffects = CommittedEffects()
-  private val committedLayoutEffects = CommittedEffects()
-
   private val runnableLock = Any()
   @GuardedBy("runnableLock") private var currentLayoutRunnable: DoLayoutRunnable? = null
   @GuardedBy("runnableLock") private var currentResolveRunnable: DoResolveRunnable? = null
@@ -144,6 +149,7 @@ class LithoRenderer(
 
   // Whether [uiThreadLayoutState] was bound without attaching its effects. Main thread only.
   private var uiThreadLayoutStateEffectsSkipped: Boolean = false
+  private var skippedEffectUpdates: Set<StateId> = emptySet()
 
   /**
    * Whether effects are being updated. Effect callbacks can call back into this renderer, but
@@ -193,7 +199,9 @@ class LithoRenderer(
       return
     }
 
-    if (currentResolveResult != null) {
+    val canReuseResolve =
+        synchronized(this) { currentResolveResult?.let(::matchesRequestedTreeProps) == true }
+    if (canReuseResolve) {
       layoutAsync(RenderMode.SetConstraints)
     } else {
       resolveAsync(RenderMode.SetConstraints)
@@ -202,7 +210,7 @@ class LithoRenderer(
 
   /**
    * Performs a synchronous layout calculation with the given constraints. Uses the current resolve
-   * result if available, otherwise performs an inline resolve.
+   * result if it matches the requested TreeProps, otherwise performs an inline resolve.
    *
    * @param constraints The size constraints to use for layout.
    * @return The resulting layout state.
@@ -212,7 +220,9 @@ class LithoRenderer(
     val resolveInputs =
         captureResolveInputs(RenderMode.SetConstraintsSync, constraints = constraints)
 
-    val resolveResult = resolveInputs.currentResolveResult ?: run { resolveSync(resolveInputs) }
+    val resolveResult =
+        resolveInputs.currentResolveResult?.takeIf { resolveInputs.matchesTreeProps(it) }
+            ?: resolveSync(resolveInputs)
 
     val layoutInputs = deriveFromResolveInputs(resolveInputs, resolveResult)
 
@@ -225,8 +235,9 @@ class LithoRenderer(
    * @param root The root component to render.
    * @param constraints The size constraints to use.
    */
-  fun render(root: Component, constraints: SizeConstraints) {
-    if (!updateInputs(newRoot = root, newConstraints = constraints)) {
+  @JvmOverloads
+  fun render(root: Component, constraints: SizeConstraints, treeProps: TreePropContainer? = null) {
+    if (!updateInputs(newRoot = root, newConstraints = constraints, newTreeProps = treeProps)) {
       return
     }
 
@@ -241,9 +252,14 @@ class LithoRenderer(
    * @param constraints The size constraints to use.
    * @return The resulting layout state.
    */
-  fun renderSync(root: Component, constraints: SizeConstraints): LayoutState {
+  @JvmOverloads
+  fun renderSync(
+      root: Component,
+      constraints: SizeConstraints,
+      treeProps: TreePropContainer? = null,
+  ): LayoutState {
 
-    val resolveInputs = captureResolveInputs(RenderMode.SetRootSync, root, constraints)
+    val resolveInputs = captureResolveInputs(RenderMode.SetRootSync, root, constraints, treeProps)
 
     val resolveResult = resolveSync(resolveInputs)
 
@@ -266,10 +282,16 @@ class LithoRenderer(
       // Marked first, so a background render that commits from now on is dropped.
       treeLifecycleProvider.release()
     } finally {
-      // A throwing release listener must not leave the renderer holding what it rendered.
-      unbind()
-      cleanup()
-      synchronized(this) { treeState = null }
+      // Cleanup must still drop the inputs if a bound effect throws while unbinding.
+      try {
+        unbind()
+      } finally {
+        try {
+          cleanup()
+        } finally {
+          synchronized(this) { treeState = null }
+        }
+      }
     }
   }
 
@@ -301,18 +323,19 @@ class LithoRenderer(
       root = EmptyComponent()
       sizeConstraints = null
       errorComponentRef.set(null)
-    }
-    committedResolveEffects.detachAll(release = false)
-    committedLayoutEffects.detachAll(release = false)
-    try {
-      committedResolveEffects.drain()
-    } finally {
-      committedLayoutEffects.drain()
+      if (isReleased) {
+        effectiveRenderTreeProps = null
+      }
     }
   }
 
   @UiThread
-  fun renderSyncWithCompatibilityChecks(root: Component, sizeConstraint: SizeConstraints) {
+  @JvmOverloads
+  fun renderSyncWithCompatibilityChecks(
+      root: Component,
+      sizeConstraint: SizeConstraints,
+      treeProps: TreePropContainer? = null,
+  ) {
     if (this.sizeConstraints != null && sizeConstraint != this.sizeConstraints) {
       DebugInfoReporter.report(category = "Collection") {
         this["event"] = "InvalidSizeConstraints"
@@ -321,7 +344,7 @@ class LithoRenderer(
         this["component"] = root.simpleName
       }
     }
-    rebind(renderSync(root, sizeConstraint))
+    rebind(renderSync(root, sizeConstraint, treeProps))
   }
 
   /**
@@ -333,37 +356,62 @@ class LithoRenderer(
    *   handler the caller owns: on a shared layout thread it would jump ahead of other trees.
    */
   @UiThread
+  @JvmOverloads
   fun renderAsyncKeepingCommittedLayout(
       root: Component,
       constraints: SizeConstraints,
       postAtFront: Boolean = false,
+      treeProps: TreePropContainer? = null,
   ): Boolean {
     val committed = currentLayoutState
     if (committed == null || committed.sizeConstraints != constraints) {
       return false
     }
-    val committedIsCurrent = ComponentUtils.isEquivalent(committed.rootComponent, root)
+    val requestedTreeProps = treeProps.takeIf { treePropsScheduling }
+    val committedIsCurrent = isLayoutFor(committed, root, requestedTreeProps)
     // A layout for an older root is only shown until [root] commits, so its effects aren't
     // attached:
     // they'd run for a component that is being replaced, and ones with unchanged deps would outlive
     // it.
-    rebind(committed, runEffects = committedIsCurrent)
+    rebind(
+        committed,
+        runEffects = committedIsCurrent,
+        perCallTreeProps = requestedTreeProps != null,
+    )
     if (uiThreadLayoutState?.sizeConstraints != constraints) {
       return false
     }
-    // The root went back to the shown layout's (e.g. a change rolled back before it rendered), so
-    // that layout won't be rebound and its skipped effects have to be attached here.
-    if (
-        committedIsCurrent && committed === uiThreadLayoutState && uiThreadLayoutStateEffectsSkipped
-    ) {
-      attachSkippedEffects(committed)
+    // A rollback to the displayed layout can attach effects without another layout pass.
+    fun attachIfRolledBack() {
+      if (
+          committedIsCurrent &&
+              committed === uiThreadLayoutState &&
+              uiThreadLayoutStateEffectsSkipped
+      ) {
+        attachSkippedEffects(committed)
+      }
     }
-    val inputsChanged = updateInputs(newRoot = root, newConstraints = constraints)
+    if (!treePropsScheduling) attachIfRolledBack()
+    val inputsChanged =
+        updateInputs(newRoot = root, newConstraints = constraints, newTreeProps = treeProps)
     if (inputsChanged || !committedIsCurrent) {
       // Always re-post: a previously queued render may never commit.
       resolveAsync(RenderMode.SetRoot, atFront = postAtFront)
     }
+    if (treePropsScheduling) attachIfRolledBack()
     return true
+  }
+
+  /** Whether [layout] was resolved for [root] and the effective TreeProps of this request. */
+  fun isLayoutFor(layout: LayoutState, root: Component, treeProps: TreePropContainer?): Boolean {
+    if (!ComponentUtils.isEquivalent(layout.rootComponent, root)) return false
+    if (!treePropsScheduling) return true
+    if (treeProps != null) {
+      val base = baseTreePropContainer.takeUnless { treeProps.replacesInheritedTreeProps }
+      return treeProps.matchesOverlay(base, layout.resolveResult.context.treePropContainer)
+    }
+    val expected = synchronized(this) { effectiveRenderTreeProps ?: baseTreePropContainer }
+    return expected == layout.resolveResult.context.treePropContainer
   }
 
   @UiThread
@@ -414,6 +462,7 @@ class LithoRenderer(
       // Released before the cleanup callbacks run, so a layout they bind isn't dropped here.
       uiThreadLayoutState = null
       uiThreadLayoutStateEffectsSkipped = false
+      skippedEffectUpdates = emptySet()
     }
     bound.cleanup()
   }
@@ -423,12 +472,29 @@ class LithoRenderer(
   @UiThread
   @Synchronized
   private fun attachSkippedEffects(layoutState: LayoutState) {
+    if (!treePropsScheduling) {
+      uiThreadLayoutStateEffectsSkipped = false
+      with(layoutState.treeState.effectsHandler) {
+            EffectContext(id, emptySet()).updateEffects(layoutState.attachables)
+          }
+          .run()
+      return
+    }
+    if (isUpdatingEffects || isReleased) return
     uiThreadLayoutStateEffectsSkipped = false
-    val effectContext = EffectContext(id, emptySet())
-    with(layoutState.treeState.effectsHandler) {
-          effectContext.updateEffects(layoutState.attachables)
-        }
-        .run()
+    val effectContext = EffectContext(id, skippedEffectUpdates)
+    skippedEffectUpdates = emptySet()
+    isUpdatingEffects = true
+    try {
+      with(layoutState.treeState.effectsHandler) {
+            effectContext.updateEffects(layoutState.attachables)
+          }
+          .run()
+    } finally {
+      isUpdatingEffects = false
+    }
+    finishEffectUpdate()
+    bindPromotedLayout()
   }
 
   private fun commitAndRunEffects(layoutState: LayoutState, updatedStates: Set<StateId>) {
@@ -451,11 +517,45 @@ class LithoRenderer(
    *
    * @param layoutState The layout state to rebind to the UI
    */
-  @UiThread private fun rebind(layoutState: LayoutState) = rebind(layoutState, runEffects = true)
+  @UiThread
+  private fun rebind(layoutState: LayoutState) {
+    if (!treePropsScheduling) {
+      rebind(layoutState, runEffects = true)
+      return
+    }
+    while (true) {
+      val (props, firstVersion) =
+          synchronized(this) { effectiveRenderTreeProps to firstLayoutVersionForTreeProps }
+      // A committed layout can be reused on rollback even though its version is from a prior epoch.
+      val compatible =
+          props == null ||
+              layoutState.version >= firstVersion ||
+              props == layoutState.resolveResult.context.treePropContainer
+      synchronized(this) {
+        if (isReleased) return
+        // The requested TreeProps may have changed while checking compatibility.
+        if (effectiveRenderTreeProps !== props) return@synchronized
+        if (!compatible || layoutState !== currentLayoutState) return
+        if (layoutState === uiThreadLayoutState && uiThreadLayoutStateEffectsSkipped) {
+          // Effects skipped for a root that has since been replaced stay detached.
+          if (ComponentUtils.isEquivalent(layoutState.rootComponent, root)) {
+            attachSkippedEffects(layoutState)
+          }
+        } else {
+          rebind(layoutState, runEffects = true)
+        }
+        return
+      }
+    }
+  }
 
   @UiThread
   @Synchronized
-  private fun rebind(layoutState: LayoutState, runEffects: Boolean) {
+  private fun rebind(
+      layoutState: LayoutState,
+      runEffects: Boolean,
+      perCallTreeProps: Boolean = false,
+  ) {
     val host = rootHost
     if (host != null && host !is LithoRenderTreeView) {
       return
@@ -466,13 +566,16 @@ class LithoRenderer(
       return
     }
 
-    promote(layoutState, runEffects)
+    promote(layoutState, runEffects, perCallTreeProps)
     // The outer rebind sets the host once the update and any deferred layout are done.
-    if (isUpdatingEffects) {
-      return
-    }
+    bindPromotedLayout()
+  }
 
-    // Sets the bound layout on a host that doesn't have it yet, e.g. one bound after a recycle.
+  @UiThread
+  @GuardedBy("this")
+  private fun bindPromotedLayout() {
+    if (isUpdatingEffects) return
+    val host = rootHost
     val bound = uiThreadLayoutState
     if (host is LithoRenderTreeView && bound != null && bound !== host.layoutState) {
       host.setLayoutState(bound, bound.treeState)
@@ -482,7 +585,11 @@ class LithoRenderer(
   /** Makes [layoutState] the bound layout and updates the effects, with or without a host. */
   @UiThread
   @Synchronized
-  private fun promote(layoutState: LayoutState, runEffects: Boolean) {
+  private fun promote(
+      layoutState: LayoutState,
+      runEffects: Boolean,
+      perCallTreeProps: Boolean = false,
+  ) {
     if (isUpdatingEffects) {
       val deferred = deferredLayoutState
       if (deferred == null || layoutState.version > deferred.version) {
@@ -511,14 +618,28 @@ class LithoRenderer(
     uiThreadLayoutStateEffectsSkipped = !runEffects
     isUpdatingEffects = true
     try {
-      commitWithPromotedUpdates(layoutState, previousUiThreadLayoutState, runEffects)
+      commitWithPromotedUpdates(
+          layoutState,
+          previousUiThreadLayoutState,
+          runEffects,
+          perCallTreeProps,
+      )
     } finally {
       isUpdatingEffects = false
     }
+    finishEffectUpdate()
+  }
+
+  @UiThread
+  @GuardedBy("this")
+  private fun finishEffectUpdate() {
     val deferred = deferredLayoutState
     if (deferred != null) {
       deferredLayoutState = null
-      promote(deferred, deferredLayoutStateRunsEffects)
+      promote(
+          deferred,
+          deferredLayoutStateRunsEffects && matchesRequestedTreeProps(deferred.resolveResult),
+      )
     }
     if (isCleanupDeferred) {
       isCleanupDeferred = false
@@ -536,6 +657,7 @@ class LithoRenderer(
       layoutState: LayoutState,
       previousLayoutState: LayoutState?,
       runEffects: Boolean,
+      perCallTreeProps: Boolean,
   ) {
     // Compute effective updates
     val mainState = treeState
@@ -543,8 +665,15 @@ class LithoRenderer(
     val updatedStates = effectiveSnapshot.keys
 
     if (runEffects) {
-      commitAndRunEffects(layoutState, updatedStates)
+      val dirtyEffects =
+          if (skippedEffectUpdates.isEmpty()) updatedStates
+          else updatedStates + skippedEffectUpdates
+      skippedEffectUpdates = emptySet()
+      commitAndRunEffects(layoutState, dirtyEffects)
     } else {
+      if (perCallTreeProps || treePropsScheduling) {
+        skippedEffectUpdates = skippedEffectUpdates + updatedStates
+      }
       layoutState.commit()
     }
 
@@ -568,28 +697,32 @@ class LithoRenderer(
   private fun updateInputs(
       newRoot: Component? = null,
       newConstraints: SizeConstraints? = null,
+      newTreeProps: TreePropContainer? = null,
   ): Boolean {
-    val canSkip =
-        (newRoot == null || ComponentUtils.isEquivalent(root, newRoot)) &&
-            (newConstraints == null || sizeConstraints == newConstraints)
-    return !canSkip && setInputs(newRoot, newConstraints)
-  }
-
-  /**
-   * The only writer of [root] and [sizeConstraints]. Checked under the monitor [cleanup] resets
-   * them with, so a render racing [release] can't restore them after it.
-   *
-   * @return false if the renderer is released and nothing was stored.
-   */
-  @GuardedBy("this")
-  private fun setInputs(newRoot: Component?, newConstraints: SizeConstraints?): Boolean {
-    if (isReleased) {
-      return false
-    }
+    if (isReleased) return false
+    val rootChanged = newRoot != null && !ComponentUtils.isEquivalent(root, newRoot)
+    val constraintsChanged = newConstraints != null && sizeConstraints != newConstraints
+    val treePropsChanged = updateTreeProps(newTreeProps)
+    if (!rootChanged && !constraintsChanged && !treePropsChanged) return false
     newRoot?.let { root = it }
     newConstraints?.let { sizeConstraints = it }
     return true
   }
+
+  @GuardedBy("this")
+  private fun updateTreeProps(override: TreePropContainer?): Boolean {
+    if (override == null || !treePropsScheduling) return false
+    val current = effectiveRenderTreeProps ?: baseTreePropContainer
+    val base = baseTreePropContainer.takeUnless { override.replacesInheritedTreeProps }
+    effectiveRenderTreeProps = override.mergeOverIfChanged(base, current) ?: return false
+    firstResolveVersionForTreeProps = nextResolveVersionCounter
+    firstLayoutVersionForTreeProps = nextLayoutVersionCounter
+    return true
+  }
+
+  @GuardedBy("this")
+  private fun matchesRequestedTreeProps(result: ResolveResult): Boolean =
+      effectiveRenderTreeProps?.let { it == result.context.treePropContainer } ?: true
 
   /**
    * Runs [schedule] under the lock [cleanup] removes scheduled work with, unless the renderer is
@@ -738,7 +871,11 @@ class LithoRenderer(
     if (isSameResolveResult && areSizeConstraintsCompatible) {
       // If the resolve result and size constraints are the same as the committed layout state, we
       // can reuse the committed layout state.
-      return layoutInputs.currentLayoutState
+      val reused = layoutInputs.currentLayoutState
+      if (layoutInputs.shouldRebindReusedLayout && reused != null) {
+        scheduleRebind(reused)
+      }
+      return reused
     }
 
     return layout(layoutInputs)
@@ -753,7 +890,8 @@ class LithoRenderer(
         treeId = id,
         component = resolveInputs.rootComponent,
         treeState = resolveInputs.localTreeState,
-        previousResult = resolveInputs.currentResolveResult,
+        previousResult =
+            resolveInputs.currentResolveResult?.takeIf { resolveInputs.matchesTreeProps(it) },
         version = resolveInputs.resolveVersion,
         useCancellableFutures = resolveInputs.renderMode.isAsync(),
     )
@@ -768,7 +906,6 @@ class LithoRenderer(
             initialStateScope,
         ) { result ->
           commitResolveResult(result)
-          committedResolveEffects.drain()
         }
 
     return if (treeFutureResult.result != null) {
@@ -788,33 +925,19 @@ class LithoRenderer(
     }
   }
 
-  /**
-   * Commits the given resolve result if it is newer than the committed resolve result, and reports
-   * it to the committed resolve effects under the same lock, so they see results in commit order.
-   */
+  /** Commits the given resolve result if it is newer than the committed resolve result. */
   @Synchronized
   private fun commitResolveResult(resolveResult: ResolveResult) {
     if (isReleased) {
       return
     }
     val committedResolveResult = currentResolveResult
-    val outcome =
-        when {
-          committedResolveResult == null ||
-              committedResolveResult.version < resolveResult.version -> CommitOutcome.COMMITTED
-          committedResolveResult === resolveResult -> CommitOutcome.ALREADY_COMMITTED
-          else -> CommitOutcome.REJECTED
-        }
-    committedResolveEffects.report(
-        resolveResult.outputs?.resolveEffects,
-        resolveResult.discardCallbacks,
-        resolveResult.outputs?.discardKeys,
-        outcome,
-        resolveResult.version,
-        resolveTreeFutures,
-        resolveFutureLock,
-    )
-    if (outcome == CommitOutcome.COMMITTED) {
+    if (
+        resolveResult.version >= firstResolveVersionForTreeProps &&
+            matchesRequestedTreeProps(resolveResult) &&
+            (committedResolveResult == null ||
+                committedResolveResult.version < resolveResult.version)
+    ) {
       currentResolveResult = resolveResult
       treeState?.commitResolveState(
           resolveResult.treeState,
@@ -836,6 +959,7 @@ class LithoRenderer(
         sizeConstraints = constraints,
         previousLayoutState = layoutInputs.currentLayoutState,
         treeState = layoutInputs.localTreeState,
+        treePropsEpoch = layoutInputs.treePropsEpoch,
     )
 
     val treeFutureResult =
@@ -849,30 +973,29 @@ class LithoRenderer(
         ) { layoutState ->
           layoutState.toRenderTree()
 
-          val committed = commitLayoutState(layoutState)
-          committedLayoutEffects.drain()
-          if (committed) {
-            // Committed before release() and posting after it: a rebind stored now would never
-            // be cleared and would keep this layout, and its components, alive.
-            scheduleUnlessReleased {
-              currentRebindRunnable?.let { runnable ->
-                uiThreadHandler.remove(runnable)
-                currentRebindRunnable = null
-              }
-              val runnable = Runnable { rebind(layoutState) }
-              currentRebindRunnable = runnable
-              uiThreadHandler.post(runnable, TAG_STATE_UPDATE)
-            }
+          if (commitLayoutState(layoutState)) {
+            scheduleRebind(layoutState)
           }
         }
 
     return treeFutureResult.result
   }
 
+  private fun scheduleRebind(layoutState: LayoutState) {
+    scheduleUnlessReleased {
+      if (treePropsScheduling && currentLayoutState !== layoutState) {
+        return@scheduleUnlessReleased
+      }
+      currentRebindRunnable?.let(uiThreadHandler::remove)
+      val runnable = Runnable { rebind(layoutState) }
+      currentRebindRunnable = runnable
+      uiThreadHandler.post(runnable, TAG_STATE_UPDATE)
+    }
+  }
+
   /**
    * Commits the given layout state if it is newer than the committed layout state and if the
-   * constraints are still compatible, and reports it to the committed layout effects under the same
-   * lock.
+   * constraints are still compatible.
    */
   @Synchronized
   private fun commitLayoutState(layoutState: LayoutState): Boolean {
@@ -880,24 +1003,12 @@ class LithoRenderer(
       return false
     }
     val currentVersion = currentLayoutState?.version ?: com.facebook.rendercore.RenderState.UNSET
-    val outcome =
-        when {
-          (layoutState.version > currentVersion) &&
-              (layoutState.sizeConstraints == sizeConstraints) &&
-              (layoutState.resolveResult == currentResolveResult) -> CommitOutcome.COMMITTED
-          currentLayoutState === layoutState -> CommitOutcome.ALREADY_COMMITTED
-          else -> CommitOutcome.REJECTED
-        }
-    committedLayoutEffects.report(
-        layoutState.resolveEffects,
-        layoutState.discardCallbacks,
-        layoutState.discardKeys,
-        outcome,
-        layoutState.version,
-        layoutTreeFutures,
-        layoutFutureLock,
-    )
-    if (outcome == CommitOutcome.COMMITTED) {
+    if (
+        (layoutState.version > currentVersion) &&
+            (layoutState.version >= firstLayoutVersionForTreeProps) &&
+            (layoutState.sizeConstraints == sizeConstraints) &&
+            (layoutState.resolveResult == currentResolveResult)
+    ) {
       currentLayoutState = layoutState
       treeState?.commitLayoutState(
           layoutState.treeState,
@@ -909,29 +1020,16 @@ class LithoRenderer(
     return false
   }
 
-  /**
-   * Merges the source tree properties with the destination tree properties container. Creates a new
-   * TreePropContainer that contains all properties from the destination container and adds any
-   * additional properties from the source container.
-   *
-   * @param destination The destination tree properties container to merge into, can be null
-   * @param source The source tree properties to merge, can be null
-   * @return A new TreePropContainer containing merged properties from destination and source
-   *   containers, or the source container if no merging is needed
-   */
+  /** [source] over a copy of [destination], or [source] itself when the copy equals it. */
   private fun mergeTreePropContainersIfNeeded(
       destination: TreePropContainer?,
       source: TreePropContainer?,
-  ): TreePropContainer? {
+  ): TreePropContainer {
     val treePropContainer = TreePropContainer.copy(destination) ?: TreePropContainer()
     if (source != null) {
       treePropContainer.putAll(source)
     }
-    return if (treePropContainer != source) {
-      treePropContainer
-    } else {
-      source
-    }
+    return if (source != null && treePropContainer == source) source else treePropContainer
   }
 
   override val uiTreeState: TreeState?
@@ -1184,9 +1282,14 @@ class LithoRenderer(
       renderMode: RenderMode,
       rootComponent: Component? = null,
       constraints: SizeConstraints? = null,
+      treeProps: TreePropContainer? = null,
   ): ResolveInputs {
     return synchronized(this) {
-      setInputs(rootComponent, constraints)
+      if (!isReleased) {
+        rootComponent?.let { root = it }
+        constraints?.let { sizeConstraints = it }
+        updateTreeProps(treeProps)
+      }
       ResolveInputs(
           resolveVersion = nextResolveVersionCounter++,
           layoutVersion = nextLayoutVersionCounter++,
@@ -1194,7 +1297,10 @@ class LithoRenderer(
           constraints = constraints ?: sizeConstraints,
           localTreeState = TreeState(treeState),
           currentResolveResult = currentResolveResult,
-          treePropContainer = combinedTreePropContainer,
+          treePropContainer = effectiveRenderTreeProps ?: baseTreePropContainer,
+          hasRenderTreeProps = effectiveRenderTreeProps != null,
+          shouldRebindReusedLayout = treePropsScheduling,
+          treePropsEpoch = firstLayoutVersionForTreeProps,
           renderMode = renderMode,
       )
     }
@@ -1203,7 +1309,7 @@ class LithoRenderer(
   /** Captures all inputs for Layout. */
   private fun captureLayoutInputs(renderMode: RenderMode): LayoutInputs {
     return synchronized(this) {
-      val resolveResult = currentResolveResult
+      val resolveResult = currentResolveResult?.takeIf(::matchesRequestedTreeProps)
       val layoutState = currentLayoutState
       LayoutInputs(
           layoutVersion = nextLayoutVersionCounter++,
@@ -1218,6 +1324,8 @@ class LithoRenderer(
                 TreeState(resolveResult?.treeState)
               },
           constraints = sizeConstraints,
+          treePropsEpoch = firstLayoutVersionForTreeProps,
+          shouldRebindReusedLayout = treePropsScheduling,
           renderMode = renderMode,
       )
     }
@@ -1235,6 +1343,8 @@ class LithoRenderer(
           currentLayoutState = currentLayoutState,
           localTreeState = TreeState(resolveResult.treeState),
           constraints = resolveInputs.constraints ?: sizeConstraints,
+          treePropsEpoch = resolveInputs.treePropsEpoch,
+          shouldRebindReusedLayout = resolveInputs.shouldRebindReusedLayout,
           renderMode = resolveInputs.renderMode,
       )
     }
@@ -1249,8 +1359,14 @@ class LithoRenderer(
       val localTreeState: TreeState,
       val currentResolveResult: ResolveResult?,
       val treePropContainer: TreePropContainer?,
+      val hasRenderTreeProps: Boolean,
+      val shouldRebindReusedLayout: Boolean,
+      val treePropsEpoch: Int,
       val renderMode: RenderMode,
-  )
+  ) {
+    fun matchesTreeProps(result: ResolveResult): Boolean =
+        !hasRenderTreeProps || treePropContainer == result.context.treePropContainer
+  }
 
   /** A class that captures all inputs for Layout. */
   private class LayoutInputs(
@@ -1259,6 +1375,8 @@ class LithoRenderer(
       val currentLayoutState: LayoutState?,
       val localTreeState: TreeState,
       val constraints: SizeConstraints?,
+      val treePropsEpoch: Int,
+      val shouldRebindReusedLayout: Boolean,
       val renderMode: RenderMode,
   )
 

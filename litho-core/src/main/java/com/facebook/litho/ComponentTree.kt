@@ -153,6 +153,7 @@ open class ComponentTree protected constructor(builder: Builder) :
   private var updateStateSyncRunnable: UpdateStateSyncRunnable? = null
 
   val context: ComponentContext
+  private val checkTreeProps = builder.config.enableTreePropsRenderScheduling
 
   private var preAllocator: ContentPreAllocator? = null
 
@@ -233,11 +234,6 @@ open class ComponentTree protected constructor(builder: Builder) :
 
   @GuardedBy("layoutStateFutureLock")
   private val layoutTreeFutures: MutableList<LayoutTreeFuture> = ArrayList()
-
-  // The resolve effects of the committed resolve result, and of the trees resolved while laying out
-  // the committed layout.
-  private val committedResolveEffects = CommittedEffects()
-  private val committedLayoutEffects = CommittedEffects()
 
   private var futureExecutionListener: TreeFuture.FutureExecutionListener? = null
 
@@ -2091,6 +2087,12 @@ open class ComponentTree protected constructor(builder: Builder) :
       val resolvedHeightSpec = if (heightSpecInitialized) heightSpec else this.heightSpec
       val mostRecentLayoutState = committedLayoutState
       val isOrderedRequest = requestVersion != NO_REQUEST_VERSION
+      val resolvedTreeProps =
+          if (checkTreeProps && treePropContainerInitialized) {
+            createTreePropContainer(treePropContainer)
+          } else {
+            this.treePropContainer
+          }
 
       if (
           !forceLayout &&
@@ -2103,7 +2105,16 @@ open class ComponentTree protected constructor(builder: Builder) :
               ) &&
               // A newer resolve (a state update) is still being laid out: recording these specs
               // could reject its layout, so lay it out at them instead.
-              !(isOrderedRequest && mostRecentLayoutState.resolveResult !== committedResolveResult)
+              !(isOrderedRequest &&
+                  mostRecentLayoutState.resolveResult !== committedResolveResult) &&
+              // The latest requested TreeProps, including ones a pending request set, must be the
+              // committed layout's; a resolve without its own uses the tree context's.
+              (!checkTreeProps ||
+                  (equals(resolvedTreeProps, this.treePropContainer) &&
+                      equals(
+                          resolvedTreeProps ?: context.treePropContainer,
+                          mostRecentLayoutState.resolveResult.context.treePropContainer,
+                      )))
       ) {
         if (isOrderedRequest && !specsSetByMeasure) {
           // The reused layout now stands for these specs, so commitLayoutState rejects a pending
@@ -2166,7 +2177,8 @@ open class ComponentTree protected constructor(builder: Builder) :
       }
 
       if (treePropContainerInitialized) {
-        val newTreeProps = createTreePropContainer(treePropContainer)
+        val newTreeProps =
+            if (checkTreeProps) resolvedTreeProps else createTreePropContainer(treePropContainer)
         if (!equals(newTreeProps, this.treePropContainer)) {
           this.treePropContainer = newTreeProps
         }
@@ -2233,6 +2245,29 @@ open class ComponentTree protected constructor(builder: Builder) :
     }
   }
 
+  private fun replacePendingResolve(next: DoResolveRunnable?): PendingWorkChange =
+      synchronized(currentDoLayoutRunnableLock) {
+        val old = currentDoResolveRunnable
+        currentDoResolveRunnable = next
+        PendingWorkChange(old, next, "doResolve", _root)
+      }
+
+  private fun replacePendingLayout(next: DoLayoutRunnable?): PendingWorkChange =
+      synchronized(currentDoLayoutRunnableLock) {
+        val old = currentDoLayoutRunnable
+        currentDoLayoutRunnable = next
+        PendingWorkChange(old, next, "doLayout", _root)
+      }
+
+  private fun cancelPendingResolve() {
+    synchronized(currentDoLayoutRunnableLock) {
+      currentDoResolveRunnable?.let { runnable ->
+        layoutThreadHandler?.remove(runnable)
+        currentDoResolveRunnable = null
+      }
+    }
+  }
+
   private fun requestRenderWithSplitFutures(
       isAsync: Boolean,
       output: Size?,
@@ -2246,9 +2281,6 @@ open class ComponentTree protected constructor(builder: Builder) :
     var currentIsAsync = isAsync
     var currentSource = source
 
-    val currentResolveResult: ResolveResult?
-    synchronized(this) { currentResolveResult = committedResolveResult }
-
     // If we're only setting root, and there are no size specs, move the operation to async
     // to avoid hanging on the main thread
     if (
@@ -2260,63 +2292,69 @@ open class ComponentTree protected constructor(builder: Builder) :
       currentSource = RenderSource.SET_ROOT_ASYNC
     }
 
-    // The current root and tree-props are the same as the committed resolved result. Therefore,
-    // there is no need to calculate the resolved result again and we can proceed straight to
-    // layout.
-    //
-    // Comparing two tree-prop containers walks the map and runs arbitrary value equals, so it has
-    // to stay behind the root check instead of being hoisted into its own val: whenever the root
-    // changed the answer cannot affect the outcome.
-    if (currentResolveResult != null) {
-      val canLayoutWithoutResolve =
-          currentResolveResult.component === root &&
-              (treePropContainer == null ||
-                  equals(currentResolveResult.context.treePropContainer, treePropContainer))
-
-      if (canLayoutWithoutResolve) {
-        requestLayoutWithSplitFutures(
-            currentResolveResult,
-            output,
-            currentSource,
-            extraAttribution,
-            false,
-            widthSpec,
-            heightSpec,
-        )
-        return
-      }
-    }
-
-    synchronized(currentDoLayoutRunnableLock) {
-      currentDoResolveRunnable?.let { runnable ->
-        layoutThreadHandler?.remove(runnable)
-        currentDoResolveRunnable = null
-      }
-    }
-
-    if (currentIsAsync) {
-      val layoutThreadHandler = this.layoutThreadHandler
-      if (layoutThreadHandler != null && root != null) {
-        synchronized(currentDoLayoutRunnableLock) {
-          currentDoResolveRunnable =
-              DoResolveRunnable(
-                  currentSource,
-                  root,
-                  treePropContainer,
-                  widthSpec,
-                  heightSpec,
-                  extraAttribution,
+    val reusableResolve: ResolveResult?
+    var resolveChange: PendingWorkChange? = null
+    if (!checkTreeProps) {
+      // The TreeProps comparison runs arbitrary value equals, so it stays outside the lock.
+      reusableResolve =
+          synchronized(this) { committedResolveResult }
+              ?.takeIf { it.canLayoutWithoutResolve(root, treePropContainer) }
+    } else {
+      synchronized(this) {
+        reusableResolve = committedResolveResult?.takeIf {
+          it.canLayoutWithoutResolve(root, treePropContainer)
+        }
+        val isCurrentRequest =
+            !released &&
+                _root === root &&
+                this.treePropContainer === treePropContainer &&
+                this.widthSpec == widthSpec &&
+                this.heightSpec == heightSpec
+        if (isCurrentRequest) {
+          // Keep the resolve reuse decision and its queue change together. A size request must
+          // not cancel the current resolve's replacement using an older committed result.
+          resolveChange =
+              replacePendingResolve(
+                  if (reusableResolve == null && currentIsAsync && root != null) {
+                    DoResolveRunnable(
+                        currentSource,
+                        root,
+                        treePropContainer,
+                        widthSpec,
+                        heightSpec,
+                        extraAttribution,
+                        layoutThreadHandler,
+                    )
+                  } else null,
               )
-
-          var tag = EMPTY_STRING
-          if (layoutThreadHandler.isTracing()) {
-            tag = "doResolve "
-            _root?.let { root -> tag = tag + root.simpleName }
-          }
-          currentDoResolveRunnable?.let { runnable -> layoutThreadHandler.post(runnable, tag) }
+        } else if (currentIsAsync) {
+          // The request that owns the current inputs is responsible for posting its resolve.
+          return
         }
       }
-    } else {
+    }
+
+    resolveChange?.apply()
+    if (reusableResolve != null) {
+      requestLayoutWithSplitFutures(
+          reusableResolve,
+          output,
+          currentSource,
+          extraAttribution,
+          false,
+          widthSpec,
+          heightSpec,
+      )
+      return
+    }
+
+    if (!checkTreeProps) {
+      cancelPendingResolve()
+      if (currentIsAsync) {
+        postResolve(currentSource, root, treePropContainer, widthSpec, heightSpec, extraAttribution)
+      }
+    }
+    if (!currentIsAsync) {
       doResolve(
           output,
           currentSource,
@@ -2326,6 +2364,32 @@ open class ComponentTree protected constructor(builder: Builder) :
           widthSpec,
           heightSpec,
       )
+    }
+  }
+
+  private fun postResolve(
+      @RenderSource source: Int,
+      root: Component?,
+      treePropContainer: TreePropContainer?,
+      widthSpec: Int,
+      heightSpec: Int,
+      extraAttribution: String?,
+  ) {
+    val layoutThreadHandler = this.layoutThreadHandler ?: return
+    if (root == null) return
+    synchronized(currentDoLayoutRunnableLock) {
+      val runnable = DoResolveRunnable(
+          source,
+          root,
+          treePropContainer,
+          widthSpec,
+          heightSpec,
+          extraAttribution,
+      )
+      currentDoResolveRunnable = runnable
+      val tag =
+          if (layoutThreadHandler.isTracing()) "doResolve ${root.simpleName}" else EMPTY_STRING
+      layoutThreadHandler.post(runnable, tag)
     }
   }
 
@@ -2346,6 +2410,7 @@ open class ComponentTree protected constructor(builder: Builder) :
     val currentResult: ResolveResult?
 
     synchronized(this) {
+      if (checkTreeProps && released) return
       if (context.lithoConfiguration.componentsConfig.renderWithCurrentInputs) {
         // The root and tree props are read with the version and the state snapshot, not when the
         // render was requested: a resolve that runs late renders the tree as it is now, so commits
@@ -2412,7 +2477,6 @@ open class ComponentTree protected constructor(builder: Builder) :
             initialStateScope,
         ) { result ->
           commitResolveResult(result)
-          committedResolveEffects.drain()
         }
 
     val resolveResult = resolveResultHolder.result
@@ -2422,7 +2486,11 @@ open class ComponentTree protected constructor(builder: Builder) :
       val isLatestRequest: Boolean
       // To check if this is the latest resolve request and we don't want to get lost of it.
       synchronized(this) { isLatestRequest = localResolveVersion == nextResolveVersion - 1 }
-      if (isWaitingButInterrupted && isLatestRequest) {
+      if (
+          isWaitingButInterrupted &&
+              isLatestRequest &&
+              !(checkTreeProps && isEquivalentResolveRunning(treeFuture))
+      ) {
         // If we found any interrupted async resolve task which is also the latest request,
         // which means the current resolve request might be getting lost and we need to re-try
         // it to make sure there's not render in flight.
@@ -2466,34 +2534,33 @@ open class ComponentTree protected constructor(builder: Builder) :
         equals(resolveResult.context.treePropContainer, treePropContainer)
   }
 
+  // The thread running it commits the same inputs, so a retry would only re-post until it ends,
+  // recursing until StackOverflowError when the layout handler runs posts inline.
+  private fun isEquivalentResolveRunning(future: ResolveTreeFuture): Boolean =
+      synchronized(resolveResultFutureLock) {
+        resolveResultFutures.any { !it.isReleased && it.isEquivalentTo(future) }
+      }
+
   @GuardedBy("this")
   private fun hasSize(): Boolean =
       widthSpec != SIZE_UNINITIALIZED || heightSpec != SIZE_UNINITIALIZED
 
-  /**
-   * Commits [resolveResult] if it is newer than the committed one, and reports it to the committed
-   * resolve effects under the same lock, so they see results in commit order.
-   */
+  @GuardedBy("this")
+  private fun resolveMatchesRequestedInputs(resolveResult: ResolveResult): Boolean =
+      !released &&
+          _root === resolveResult.component &&
+          equals(
+              treePropContainer ?: context.treePropContainer,
+              resolveResult.context.treePropContainer,
+          )
+
   @Synchronized
   private fun commitResolveResult(resolveResult: ResolveResult) {
-    val outcome =
-        when {
-          committedResolveResult == null ||
-              (committedResolveResult?.version ?: Int.MIN_VALUE) < resolveResult.version ->
-              CommitOutcome.COMMITTED
-          committedResolveResult === resolveResult -> CommitOutcome.ALREADY_COMMITTED
-          else -> CommitOutcome.REJECTED
-        }
-    committedResolveEffects.report(
-        resolveResult.outputs?.resolveEffects,
-        resolveResult.discardCallbacks,
-        resolveResult.outputs?.discardKeys,
-        outcome,
-        resolveResult.version,
-        resolveResultFutures,
-        resolveResultFutureLock,
-    )
-    if (outcome == CommitOutcome.COMMITTED) {
+    if (
+        (!checkTreeProps || resolveMatchesRequestedInputs(resolveResult)) &&
+            (committedResolveResult == null ||
+                (committedResolveResult?.version ?: Int.MIN_VALUE) < resolveResult.version)
+    ) {
       committedResolveResult = resolveResult
 
       getCommittedTreeStateSync()
@@ -2522,30 +2589,97 @@ open class ComponentTree protected constructor(builder: Builder) :
       )
     }
 
+    if (checkTreeProps) {
+      val layoutChange =
+          synchronized(this) {
+            if (
+                resolveResult === committedResolveResult &&
+                    resolveMatchesRequestedInputs(resolveResult) &&
+                    this.widthSpec == widthSpec &&
+                    this.heightSpec == heightSpec
+            ) {
+              replacePendingLayout(
+                  if (isAsync && !forceSyncCalculation) {
+                    DoLayoutRunnable(
+                        resolveResult,
+                        source,
+                        widthSpec,
+                        heightSpec,
+                        extraAttribution,
+                        layoutThreadHandler,
+                    )
+                  } else null,
+              )
+            } else null
+          }
+      layoutChange?.apply()
+    } else {
+      cancelPendingLayout()
+      if (isAsync && !forceSyncCalculation) {
+        postLayout(resolveResult, source, extraAttribution, widthSpec, heightSpec)
+      }
+    }
+    if (!isAsync || forceSyncCalculation) {
+      doLayout(resolveResult, output, source, extraAttribution, widthSpec, heightSpec)
+      if (checkTreeProps && forceSyncCalculation) {
+        // A late resolve for the same root and props can still win by resolve version. The
+        // caller's requested size is not necessarily the size that this result must commit at.
+        val currentSpecs =
+            synchronized(this) {
+              if (
+                  resolveResult === committedResolveResult &&
+                      resolveMatchesRequestedInputs(resolveResult) &&
+                      (this.widthSpec != widthSpec || this.heightSpec != heightSpec) &&
+                      !isCompatibleSpec(
+                          committedLayoutState?.takeIf { it.resolveResult === resolveResult },
+                          this.widthSpec,
+                          this.heightSpec,
+                      )
+              ) {
+                this.widthSpec to this.heightSpec
+              } else null
+            }
+        if (currentSpecs != null) {
+          doLayout(
+              resolveResult,
+              null,
+              source,
+              extraAttribution,
+              currentSpecs.first,
+              currentSpecs.second,
+          )
+        }
+      }
+    }
+  }
+
+  private fun cancelPendingLayout() {
     synchronized(currentDoLayoutRunnableLock) {
       currentDoLayoutRunnable?.let { runnable ->
         layoutThreadHandler?.remove(runnable)
         currentDoLayoutRunnable = null
       }
     }
+  }
 
-    if (isAsync && !forceSyncCalculation) {
-      val layoutThreadHandler = this.layoutThreadHandler
-      if (layoutThreadHandler != null) {
-        synchronized(currentDoLayoutRunnableLock) {
-          currentDoLayoutRunnable =
-              DoLayoutRunnable(resolveResult, source, widthSpec, heightSpec, extraAttribution)
-
-          var tag = EMPTY_STRING
-          if (layoutThreadHandler.isTracing()) {
-            tag = "doLayout "
-            _root?.let { root -> tag = tag + root.simpleName }
-          }
-          currentDoLayoutRunnable?.let { runnable -> layoutThreadHandler.post(runnable, tag) }
-        }
+  private fun postLayout(
+      resolveResult: ResolveResult,
+      @RenderSource source: Int,
+      extraAttribution: String?,
+      widthSpec: Int,
+      heightSpec: Int,
+  ) {
+    val layoutThreadHandler = this.layoutThreadHandler ?: return
+    synchronized(currentDoLayoutRunnableLock) {
+      val runnable =
+          DoLayoutRunnable(resolveResult, source, widthSpec, heightSpec, extraAttribution)
+      currentDoLayoutRunnable = runnable
+      var tag = EMPTY_STRING
+      if (layoutThreadHandler.isTracing()) {
+        tag = "doLayout "
+        _root?.let { root -> tag += root.simpleName }
       }
-    } else {
-      doLayout(resolveResult, output, source, extraAttribution, widthSpec, heightSpec)
+      layoutThreadHandler.post(runnable, tag)
     }
   }
 
@@ -2566,6 +2700,7 @@ open class ComponentTree protected constructor(builder: Builder) :
     var layoutHeightSpec = heightSpec
 
     synchronized(this) {
+      if (checkTreeProps && released) return
       currentLayoutState = committedLayoutState
       val previousLayout = currentLayoutState
       // A layout-only pass (same resolve, new size specs) continues from the last committed
@@ -2634,8 +2769,6 @@ open class ComponentTree protected constructor(builder: Builder) :
             treePropContainer,
             resolveResult.component,
         )
-      } else {
-        layoutState.discardCallbacks?.onDiscarded()
       }
     }
   }
@@ -2668,6 +2801,9 @@ open class ComponentTree protected constructor(builder: Builder) :
       // TODO(t66287929): Remove isCommitted check by only allowing one LayoutStateFuture at a time
       if (
           layoutVersion > committedLayoutVersion &&
+              (!checkTreeProps ||
+                  (layoutState.resolveResult === committedResolveResult &&
+                      resolveMatchesRequestedInputs(layoutState.resolveResult))) &&
               !layoutState.isCommitted() &&
               isCompatibleSpec(layoutState, this.widthSpec, this.heightSpec)
       ) {
@@ -2702,20 +2838,6 @@ open class ComponentTree protected constructor(builder: Builder) :
         logFinishLayout(source, extraAttribution, layoutState, committedNewLayout)
       }
 
-      committedLayoutEffects.report(
-          layoutState.resolveEffects,
-          layoutState.discardCallbacks,
-          layoutState.discardKeys,
-          when {
-            committedNewLayout -> CommitOutcome.COMMITTED
-            layoutState.isCommitted() -> CommitOutcome.ALREADY_COMMITTED
-            else -> CommitOutcome.REJECTED
-          },
-          layoutVersion,
-          layoutTreeFutures,
-          layoutStateFutureLock,
-      )
-
       val stateToCommit = layoutState.treeState
       if (committedNewLayout) {
         getCommittedTreeStateSync()
@@ -2735,8 +2857,6 @@ open class ComponentTree protected constructor(builder: Builder) :
         measureListeners = this.measureListeners?.toList()
       }
     }
-
-    committedLayoutEffects.drain()
 
     if (committedNewLayout) {
       measureListeners?.forEach { measureListener ->
@@ -2834,24 +2954,19 @@ open class ComponentTree protected constructor(builder: Builder) :
 
     val effectsHandler: EffectHandler?
     val shouldCloseLithoSaveableStateRegistry: Boolean
-    val releasedCalculations = ArrayList<DiscardCallbacks>()
+    var pendingResolve: PendingWorkChange? = null
+    var pendingLayout: PendingWorkChange? = null
     synchronized(this) {
       batchedStateUpdatesStrategy.release()
 
       mainThreadHandler.remove(backgroundLayoutStateUpdateRunnable)
 
-      synchronized(currentDoLayoutRunnableLock) {
-        currentDoResolveRunnable?.let { runnable ->
-          layoutThreadHandler?.remove(runnable)
-          currentDoResolveRunnable = null
-        }
-      }
-
-      synchronized(currentDoLayoutRunnableLock) {
-        currentDoLayoutRunnable?.let { runnable ->
-          layoutThreadHandler?.remove(runnable)
-          currentDoLayoutRunnable = null
-        }
+      if (checkTreeProps) {
+        pendingResolve = replacePendingResolve(null)
+        pendingLayout = replacePendingLayout(null)
+      } else {
+        cancelPendingResolve()
+        cancelPendingLayout()
       }
 
       synchronized(updateStateSyncRunnableLock) {
@@ -2864,7 +2979,6 @@ open class ComponentTree protected constructor(builder: Builder) :
       synchronized(resolveResultFutureLock) {
         for (rtf in resolveResultFutures) {
           rtf.release()
-          releasedCalculations.add(rtf.discardCallbacks)
         }
         resolveResultFutures.clear()
       }
@@ -2872,7 +2986,6 @@ open class ComponentTree protected constructor(builder: Builder) :
       synchronized(layoutStateFutureLock) {
         for (ltf in layoutTreeFutures) {
           ltf.release()
-          releasedCalculations.add(ltf.discardCallbacks)
         }
         layoutTreeFutures.clear()
       }
@@ -2922,6 +3035,8 @@ open class ComponentTree protected constructor(builder: Builder) :
               !retainedLithoSaveableStateRegistryAcquired
     }
 
+    pendingResolve?.apply()
+    pendingLayout?.apply()
     ComponentTreeRegistry.markReleased(this)
 
     if (context.lithoConfiguration.componentsConfig.detachStateUpdaterOnTreeRelease) {
@@ -2938,16 +3053,6 @@ open class ComponentTree protected constructor(builder: Builder) :
       }
     }
     onReleaseListeners = null
-
-    // Calculations still running can never be committed now, and results reported from now on are
-    // discarded.
-    committedResolveEffects.detachAll(release = true, calculations = releasedCalculations)
-    committedLayoutEffects.detachAll(release = true)
-    try {
-      committedResolveEffects.drain()
-    } finally {
-      committedLayoutEffects.drain()
-    }
   }
 
   @Synchronized
@@ -3033,17 +3138,19 @@ open class ComponentTree protected constructor(builder: Builder) :
     }
   }
 
+  private fun ResolveResult.canLayoutWithoutResolve(
+      root: Component?,
+      treeProps: TreePropContainer?,
+  ): Boolean =
+      component === root && (treeProps == null || equals(context.treePropContainer, treeProps))
+
   private fun createTreePropContainer(inputTreeProps: TreePropContainer?): TreePropContainer? {
-    var treePropContainer = TreePropContainer.copy(parentTreePropContainer)
-    if (inputTreeProps != null) {
-      if (treePropContainer == null) {
-        treePropContainer = TreePropContainer()
-      }
-      treePropContainer.putAll(inputTreeProps)
-    }
-    if (treePropContainer == null) {
-      treePropContainer = TreePropContainer()
-    }
+    val treePropContainer =
+        if (inputTreeProps?.replacesInheritedTreeProps == true) {
+          TreePropContainer.acquire(inputTreeProps)
+        } else {
+          TreePropContainer.acquire(parentTreePropContainer).apply { putAll(inputTreeProps) }
+        }
     // The default tree props implicit to the component tree so we don't want them to be
     // overridden by the parent.
     val implicitContainer =
@@ -3200,6 +3307,9 @@ open class ComponentTree protected constructor(builder: Builder) :
     } else {
       // Developers may still set the lifecycle owner on the Tree Prop directly.
       treePropContainer.put(LifecycleOwnerTreeProp, owner)
+      if (checkTreeProps) {
+        implicitTreePropContainer?.put(LifecycleOwnerTreeProp, owner)
+      }
     }
   }
 
@@ -3586,6 +3696,28 @@ open class ComponentTree protected constructor(builder: Builder) :
     }
   }
 
+  private abstract class LayoutWork(val handler: RunnableHandler?) : ThreadTracingRunnable()
+
+  // The entry is replaced before the handler is called: an executor may run inline, and a
+  // cancelled entry may be posted late. It cannot run unless it still owns the slot.
+  private class PendingWorkChange(
+      private val previous: LayoutWork?,
+      private val next: LayoutWork?,
+      private val label: String,
+      private val root: Component?,
+  ) {
+    fun apply() {
+      previous?.let { it.handler?.remove(it) }
+      next?.let { work ->
+        work.handler?.let { handler ->
+          val tag =
+              if (handler.isTracing()) "$label ${root?.simpleName.orEmpty()}" else EMPTY_STRING
+          handler.post(work, tag)
+        }
+      }
+    }
+  }
+
   private inner class DoResolveRunnable(
       @Suppress("ANNOTATION_WILL_BE_APPLIED_ALSO_TO_PROPERTY_OR_FIELD")
       @RenderSource
@@ -3595,9 +3727,16 @@ open class ComponentTree protected constructor(builder: Builder) :
       private val widthSpec: Int,
       private val heightSpec: Int,
       private val attribution: String?,
-  ) : ThreadTracingRunnable() {
+      handler: RunnableHandler? = null,
+  ) : LayoutWork(handler) {
 
     override fun tracedRun() {
+      if (checkTreeProps) {
+        synchronized(currentDoLayoutRunnableLock) {
+          if (currentDoResolveRunnable !== this) return
+          currentDoResolveRunnable = null
+        }
+      }
       doResolve(null, source, attribution, root, treePropContainer, widthSpec, heightSpec)
     }
   }
@@ -3610,9 +3749,16 @@ open class ComponentTree protected constructor(builder: Builder) :
       private val widthSpec: Int,
       private val heightSpec: Int,
       private val attribution: String?,
-  ) : ThreadTracingRunnable() {
+      handler: RunnableHandler? = null,
+  ) : LayoutWork(handler) {
 
     override fun tracedRun() {
+      if (checkTreeProps) {
+        synchronized(currentDoLayoutRunnableLock) {
+          if (currentDoLayoutRunnable !== this) return
+          currentDoLayoutRunnable = null
+        }
+      }
       doLayout(resolveResult, null, source, attribution, widthSpec, heightSpec)
     }
   }

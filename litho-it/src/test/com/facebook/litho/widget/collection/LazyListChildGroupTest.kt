@@ -21,14 +21,19 @@ import com.facebook.litho.Component
 import com.facebook.litho.ComponentScope
 import com.facebook.litho.KComponent
 import com.facebook.litho.State
+import com.facebook.litho.Style
+import com.facebook.litho.TreePropContainer
 import com.facebook.litho.config.ComponentsConfiguration
+import com.facebook.litho.core.height
 import com.facebook.litho.kotlin.widget.Text
 import com.facebook.litho.layout.flexbox.Column
 import com.facebook.litho.onCleanup
 import com.facebook.litho.testing.LithoTestRule
 import com.facebook.litho.testing.testrunner.LithoTestRunner
+import com.facebook.litho.treePropOf
 import com.facebook.litho.useEffect
 import com.facebook.litho.useState
+import com.facebook.rendercore.px
 import java.util.concurrent.atomic.AtomicInteger
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.Rule
@@ -48,6 +53,7 @@ abstract class LazyListChildGroupTestCases(enableNewCollection: Boolean) {
       ComponentsConfiguration.defaultInstance.copy(
           enableNewCollection = enableNewCollection,
           enableLazyListChildGroups = true,
+          enableTreePropsRenderScheduling = true,
       ),
   )
 
@@ -207,6 +213,32 @@ abstract class LazyListChildGroupTestCases(enableNewCollection: Boolean) {
   }
 
   @Test
+  fun `group scrolling does not fall back to an internal generated ID`() {
+    val controller = LazyCollectionController()
+    val row = Column(style = Style.height(30.px))
+    class Owner : KComponent() {
+      override fun ComponentScope.render(): Component =
+          LazyList(style = Style.height(100.px), lazyCollectionController = controller) {
+            repeat(20) { index -> child(id = index, component = Text("$index")) }
+            childGroup(id = "generated") { child(component = row) }
+            repeat(20) { index -> child(id = index + 20, component = Text("$index")) }
+          }
+    }
+    val view = lithoTestRule.render(widthPx = 100, heightPx = 100) { Owner() }
+    lithoTestRule.idle()
+    val layoutManager = controller.recyclerView?.layoutManager as LinearLayoutManager
+    lithoTestRule.act(view) { controller.scrollToIdInGroup("generated", "${row.typeId}:1") }
+    view.setRoot(Owner())
+    lithoTestRule.idle()
+    assertThat(layoutManager.findFirstVisibleItemPosition()).isEqualTo(0)
+
+    lithoTestRule.act(view) { controller.scrollToIndex(20) }
+    view.setRoot(Owner())
+    lithoTestRule.idle()
+    assertThat(layoutManager.findFirstVisibleItemPosition()).isEqualTo(20)
+  }
+
+  @Test
   fun `an effect in a group attaches with the group and detaches when the group is removed`() {
     val calls = mutableListOf<String>()
     lateinit var count: State<Int>
@@ -273,6 +305,80 @@ abstract class LazyListChildGroupTestCases(enableNewCollection: Boolean) {
             ChildGroupRowId("second", "count:0"),
             ChildGroupRowId("first", "count:1"),
         )
+  }
+
+  @Test
+  fun `a row renders with its own TreeProps, and again when only they change`() {
+    val prop = treePropOf<String?> { null }
+    val seen = mutableListOf<String?>()
+
+    class Reader : KComponent() {
+      override fun ComponentScope.render(): Component {
+        seen.add(prop.value)
+        return Text("row")
+      }
+    }
+
+    val reader = Reader()
+
+    class Owner(private val value: String) : KComponent() {
+      override fun ComponentScope.render(): Component =
+          LazyList(style = Style.height(1000.px)) {
+            children.addResolved(
+                CollectionChild(
+                    id = "row",
+                    component = reader,
+                    treePropContainer = TreePropContainer().apply { put(prop, value) },
+                ),
+            )
+          }
+    }
+
+    val testLithoView = lithoTestRule.render(widthPx = 500, heightPx = 1000) { Owner("a") }
+    lithoTestRule.idle()
+    testLithoView.setRoot(Owner("b"))
+    lithoTestRule.idle()
+
+    assertThat(seen).contains("a")
+    assertThat(seen.last()).isEqualTo("b")
+  }
+
+  @Test
+  fun `reparenting a group keeps its state effect and row id`() {
+    val state = java.util.concurrent.atomic.AtomicReference<State<Int>>()
+    val effects = mutableListOf<String>()
+
+    @Suppress("KComponentHookCallsite")
+    fun LazyListChildrenScope.moving() {
+      childGroup(id = "moving") {
+        val current = useState { 0 }
+        state.set(current)
+        useEffect(Unit) {
+          effects.add("attach")
+          onCleanup { effects.add("detach") }
+        }
+        child(id = "row", component = Text("${current.value}"))
+      }
+    }
+
+    class Owner(private val underFirst: Boolean) : KComponent() {
+      override fun ComponentScope.render(): Component = LazyList {
+        childGroup(id = "first") { if (underFirst) moving() }
+        childGroup(id = "second") { if (!underFirst) moving() }
+      }
+    }
+
+    val view = lithoTestRule.render(widthPx = 500, heightPx = 1000) { Owner(true) }
+    lithoTestRule.act(view) { state.get().update { 7 } }
+    lithoTestRule.idle()
+    assertThat(state.get().value).isEqualTo(7)
+
+    lithoTestRule.act(view) { view.setRoot(Owner(false)) }
+    lithoTestRule.idle()
+    assertThat(state.get().value).isEqualTo(7)
+    assertThat(effects).containsExactly("attach")
+    assertThat(view.findCollectionComponent()?.items?.map { it.id })
+        .containsExactly(ChildGroupRowId("moving", "row"))
   }
 
   // Packaged lint cannot see this helper's separate synchronous childGroup render scope.

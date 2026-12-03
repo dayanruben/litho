@@ -17,6 +17,7 @@
 package com.facebook.litho.widget.collection
 
 import com.facebook.litho.Component
+import com.facebook.litho.TreePropContainer
 
 /**
  * A container for the children of a Lazy Collection. Manages the creation of ids, and callback
@@ -84,6 +85,54 @@ class LazyCollectionChildren {
       customAttributes: Map<String, Any?>? = null,
       parentWidthPercent: Float = -1f,
       parentHeightPercent: Float = -1f,
+  ) = addComponent(
+      component,
+      id,
+      isSticky,
+      isFullSpan,
+      spanSize,
+      onNearViewport,
+      customAttributes,
+      parentWidthPercent,
+      parentHeightPercent,
+  ) {
+    treePropsProvider?.invoke()
+  }
+
+  internal inline fun addFromFactory(
+      id: Any,
+      isSticky: Boolean,
+      parentWidthPercent: Float,
+      parentHeightPercent: Float,
+      component: (TreePropContainer?) -> Component?,
+  ) {
+    val treeProps = treePropsProvider?.invoke()
+    addComponent(
+        component(treeProps),
+        id,
+        isSticky,
+        false,
+        null,
+        null,
+        null,
+        parentWidthPercent,
+        parentHeightPercent,
+    ) {
+      treeProps
+    }
+  }
+
+  private inline fun addComponent(
+      component: Component?,
+      id: Any?,
+      isSticky: Boolean,
+      isFullSpan: Boolean,
+      spanSize: Int?,
+      onNearViewport: OnNearCallback?,
+      customAttributes: Map<String, Any?>?,
+      parentWidthPercent: Float,
+      parentHeightPercent: Float,
+      treeProps: () -> TreePropContainer?,
   ) {
     val resolvedId = getResolvedId(id, component)
     component ?: return
@@ -102,7 +151,9 @@ class LazyCollectionChildren {
         null,
         customAttributes,
         onNearViewport,
+        treeProps(),
     )
+    child.hasExplicitId = id != null
     collectionChildrenBuilder.add(child)
     maybeRegisterForOnEnterOrNearCallbacks(child)
   }
@@ -117,6 +168,54 @@ class LazyCollectionChildren {
       parentWidthPercent: Float = -1f,
       parentHeightPercent: Float = -1f,
       componentFunction: () -> Component?,
+  ) = addDeferredComponent(
+      id,
+      isSticky,
+      isFullSpan,
+      spanSize,
+      onNearViewport,
+      deps,
+      parentWidthPercent,
+      parentHeightPercent,
+      { componentFunction() },
+  ) {
+    treePropsProvider?.invoke()
+  }
+
+  internal fun addDeferredWithTreeProps(
+      id: Any?,
+      isSticky: Boolean,
+      deps: Array<Any?>,
+      parentWidthPercent: Float,
+      parentHeightPercent: Float,
+      treeProps: TreePropContainer?,
+      onNearViewport: OnNearCallback? = null,
+      componentFunction: () -> Component?,
+  ) = addDeferredComponent(
+      id,
+      isSticky,
+      false,
+      null,
+      onNearViewport,
+      deps,
+      parentWidthPercent,
+      parentHeightPercent,
+      componentFunction,
+  ) {
+    treeProps
+  }
+
+  private inline fun addDeferredComponent(
+      id: Any?,
+      isSticky: Boolean,
+      isFullSpan: Boolean,
+      spanSize: Int?,
+      onNearViewport: OnNearCallback?,
+      deps: Array<Any?>,
+      parentWidthPercent: Float,
+      parentHeightPercent: Float,
+      noinline componentFunction: () -> Component?,
+      treeProps: () -> TreePropContainer?,
   ) {
     if (id == null) {
       hasGeneratedIds = true
@@ -124,7 +223,7 @@ class LazyCollectionChildren {
     val child = CollectionChild(
         getResolvedId(id),
         null,
-        { componentFunction() },
+        componentFunction,
         isSticky,
         isFullSpan,
         spanSize,
@@ -133,7 +232,9 @@ class LazyCollectionChildren {
         deps,
         null,
         onNearViewport,
+        treeProps(),
     )
+    child.hasExplicitId = id != null
     collectionChildrenBuilder.add(child)
     maybeRegisterForOnEnterOrNearCallbacks(child)
   }
@@ -155,9 +256,14 @@ class LazyCollectionChildren {
     )
   }
 
+  /** The TreeProps that rows and groups declared from now on are provided with. */
+  internal var treePropsProvider: (() -> TreePropContainer?)? = null
+
   internal fun addChildGroup(id: Any, content: LazyListChildGroupScope.() -> Unit) {
     val groups = childGroups ?: ArrayList<ChildGroup>().also { childGroups = it }
-    groups.add(ChildGroup(id, content, position = collectionChildrenBuilder.size))
+    groups.add(
+        ChildGroup(id, content, collectionChildrenBuilder.size, treePropsProvider?.invoke()),
+    )
   }
 
   internal fun inheritGeneratedIds(children: LazyCollectionChildren) {

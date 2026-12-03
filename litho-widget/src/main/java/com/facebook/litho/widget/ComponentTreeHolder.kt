@@ -262,6 +262,7 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
     val component: Component
     val treePropContainer: TreePropContainer?
     val version: Int
+    val isChildGroupRow: Boolean
 
     synchronized(this) {
       if (renderInfo.rendersView() || isRemoved) {
@@ -273,7 +274,9 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
 
       componentTree = ensureComponentTree(context)
       component = renderInfo.component
-      treePropContainer = (renderInfo as? TreePropsWrappedRenderInfo)?.treePropContainer
+      val wrapper = renderInfo as? TreePropsWrappedRenderInfo
+      treePropContainer = wrapper?.treePropContainer
+      isChildGroupRow = wrapper?.fromChildGroup == true
       version = renderInfoVersion
     }
 
@@ -305,6 +308,7 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
       // The render info may have changed during the layout, even to a view, which has no component.
       if (
           componentTree === this._componentTree &&
+              canMarkTreeValid(version, isChildGroupRow) &&
               renderInfo.rendersComponent() &&
               component === renderInfo.component
       ) {
@@ -352,6 +356,7 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
     val component: Component
     val treePropContainer: TreePropContainer?
     val version: Int
+    val isChildGroupRow: Boolean
 
     synchronized(this) {
       if (renderInfo.rendersView() || isRemoved) {
@@ -363,7 +368,9 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
 
       componentTree = ensureComponentTree(context)
       component = renderInfo.component
-      treePropContainer = (renderInfo as? TreePropsWrappedRenderInfo)?.treePropContainer
+      val wrapper = renderInfo as? TreePropsWrappedRenderInfo
+      treePropContainer = wrapper?.treePropContainer
+      isChildGroupRow = wrapper?.fromChildGroup == true
       version = renderInfoVersion
     }
 
@@ -395,12 +402,24 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
     synchronized(this) {
       if (
           this._componentTree === componentTree &&
+              canMarkTreeValid(version, isChildGroupRow) &&
               renderInfo.rendersComponent() &&
               component === renderInfo.component
       ) {
         _isTreeValid = true
       }
     }
+  }
+
+  @GuardedBy("this")
+  private fun canMarkTreeValid(version: Int, wasChildGroupRow: Boolean): Boolean {
+    val isCurrent =
+        version == renderInfoVersion ||
+            (!wasChildGroupRow &&
+                (renderInfo as? TreePropsWrappedRenderInfo)?.fromChildGroup != true)
+    // A stale request may have replaced the TreeProps of a tree a newer request already validated.
+    if (!isCurrent) _isTreeValid = false
+    return isCurrent
   }
 
   /**
@@ -687,16 +706,30 @@ open class ComponentTreeHolder @VisibleForTesting internal constructor(builder: 
      */
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     fun stableIdSaveableStateKey(renderInfo: RenderInfo): String? =
-        when (val id = renderInfo.getCustomAttribute(RecyclerBinder.ID_CUSTOM_ATTR_KEY)) {
-          is String -> "string:${id.length}:$id"
-          is Byte,
-          is Short,
-          is Int,
-          is Long,
-          is Boolean,
-          is Char -> "${id.javaClass.name}:$id"
-          is Enum<*> -> "${id.javaClass.name}:${id.name}"
-          else -> null
+        stableIdKey(renderInfo.getCustomAttribute(RecyclerBinder.ID_CUSTOM_ATTR_KEY))
+
+    private fun stableIdKey(id: Any?): String? {
+      return when (id) {
+        is String -> "string:${id.length}:$id"
+        is Byte,
+        is Short,
+        is Int,
+        is Long,
+        is Boolean,
+        is Char -> "${id.javaClass.name}:$id"
+        is Enum<*> -> "${id.javaClass.name}:${id.name}"
+        is CompositeStableId -> {
+          val parts = id.stableIdParts?.map { stableIdKey(it) ?: return null } ?: return null
+          "${id.javaClass.name}:${parts.size}:" + parts.joinToString("") { "${it.length}:$it" }
         }
+        else -> null
+      }
+    }
   }
+}
+
+/** A row id made of parts; it has a stable saveable state encoding when every part has one. */
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+interface CompositeStableId {
+  val stableIdParts: List<Any?>?
 }

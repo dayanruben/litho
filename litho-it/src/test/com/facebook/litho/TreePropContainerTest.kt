@@ -49,6 +49,34 @@ class TreePropContainerTest(private val useScatterMap: Boolean) {
   }
 
   @Test
+  fun `shared row snapshots reject mutation and allow mutable copies`() {
+    val source = filled(useScatterMap)
+    val shared = source.asReadOnlyRowTreeProps()
+    assertThat(shared.asReadOnlyRowTreeProps()).isSameAs(shared)
+    assertThat(shared.replacesInheritedTreeProps).isTrue()
+    source.put(intProp, 2)
+    assertThat(shared[intProp]).isEqualTo(1)
+    assertThat(runCatching { shared.put(intProp, 3) }.exceptionOrNull())
+        .isInstanceOf(IllegalStateException::class.java)
+    assertThat(runCatching { shared.remove(intProp) }.exceptionOrNull())
+        .isInstanceOf(IllegalStateException::class.java)
+    assertThat(runCatching { shared.reset() }.exceptionOrNull())
+        .isInstanceOf(IllegalStateException::class.java)
+    assertThat(runCatching { shared.putAll(source) }.exceptionOrNull())
+        .isInstanceOf(IllegalStateException::class.java)
+    val copy = shared.copyAsRowTreeProps()
+    copy.put(intProp, 4)
+    assertThat(copy[intProp]).isEqualTo(4)
+    assertThat(shared[intProp]).isEqualTo(1)
+
+    val reset = TreePropContainer.EMPTY_ROW_TREE_PROPS
+    assertThat(reset.replacesInheritedTreeProps).isFalse()
+    assertThat(runCatching { reset.put(intProp, 5) }.exceptionOrNull())
+        .isInstanceOf(IllegalStateException::class.java)
+    assertThat(reset.isEmpty()).isTrue()
+  }
+
+  @Test
   fun `a tree prop that was never set reads its default`() {
     val container = TreePropContainer()
 
@@ -146,6 +174,52 @@ class TreePropContainerTest(private val useScatterMap: Boolean) {
       assertThat(container).isEqualTo(other)
       assertThat(other).isEqualTo(container)
       assertThat(container.hashCode()).isEqualTo(other.hashCode())
+    }
+  }
+
+  @Test
+  fun `overlay equality respects inherited keys, explicit null and replacement`() {
+    val extraProp = treePropOf { 0 }
+    val base =
+        TreePropContainer().apply {
+          put(intProp, 1)
+          put(nullableProp, "base")
+        }
+    for (overrideUsesScatterMap in BOTH) {
+      val override = containerOf(overrideUsesScatterMap) { put(nullableProp, null) }
+      val expected =
+          containerOf(!overrideUsesScatterMap) {
+            put(intProp, 1)
+            put(nullableProp, null)
+          }
+      assertThat(override.matchesOverlay(base, expected)).isTrue()
+      assertThat(override.mergeOverIfChanged(base, expected)).isNull()
+      assertThat(override.matchesOverlay(base, base)).isFalse()
+      assertThat(override.matchesOverlay(null, expected)).isFalse()
+      assertThat(override.matchesOverlay(null, override)).isTrue()
+      assertThat(override.mergeOverIfChanged(null, override)).isNull()
+
+      expected.put(extraProp, 2)
+      assertThat(override.matchesOverlay(base, expected)).isFalse()
+      val merged = checkNotNull(override.mergeOverIfChanged(base, expected))
+      assertThat(merged).isNotSameAs(base).isNotSameAs(override)
+      override.put(nullableProp, "changed")
+      assertThat(merged[intProp]).isEqualTo(1)
+      assertThat(merged[nullableProp]).isNull()
+      assertThat(merged[extraProp]).isEqualTo(0)
+    }
+  }
+
+  @Test
+  fun `base identity is reused for empty and overlapping equal overlays`() {
+    val base = filled(useScatterMap)
+    for (overrideUsesScatterMap in BOTH) {
+      val override = containerOf(overrideUsesScatterMap) {}
+      assertThat(override.matchesOverlay(base, base)).isTrue()
+      assertThat(override.mergeOverIfChanged(base, base)).isNull()
+      override.put(nullableProp, null)
+      assertThat(override.matchesOverlay(base, base)).isTrue()
+      assertThat(override.mergeOverIfChanged(base, base)).isNull()
     }
   }
 

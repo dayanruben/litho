@@ -16,6 +16,7 @@
 
 package com.facebook.litho
 
+import androidx.annotation.RestrictTo
 import androidx.collection.MutableScatterMap
 import com.facebook.infer.annotation.ThreadConfined
 import com.facebook.infer.annotation.ThreadSafe
@@ -40,7 +41,24 @@ private constructor(
     private val scatterMap: MutableScatterMap<TreeProp<*>, Any?>?,
 ) {
 
+  // Request metadata: consumed when forming the effective values, not part of value equality.
+  internal var replacesInheritedTreeProps: Boolean = false
+    private set
+
+  private var isReadOnly: Boolean = false
+
   constructor() : this(ComponentsConfiguration.useScatterMapInTreePropContainer)
+
+  /** A row carries its entire current environment, not an overlay on the tree's initial inputs. */
+  @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+  fun copyAsRowTreeProps(): TreePropContainer =
+      acquire(this).also { it.replacesInheritedTreeProps = true }
+
+  /** An authoritative snapshot that can be shared by rows; call [copyAsRowTreeProps] to edit. */
+  @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+  fun asReadOnlyRowTreeProps(): TreePropContainer =
+      if (isReadOnly && replacesInheritedTreeProps) this
+      else copyAsRowTreeProps().also { it.isReadOnly = true }
 
   private constructor(
       useScatterMap: Boolean,
@@ -59,6 +77,7 @@ private constructor(
   }
 
   private fun putEntry(treeProp: TreeProp<*>, value: Any?) {
+    check(!isReadOnly) { "Shared row TreeProps must be copied before writing" }
     val scatterMap = scatterMap
     if (scatterMap != null) {
       synchronized(scatterMap) { scatterMap[treeProp] = value }
@@ -141,11 +160,77 @@ private constructor(
     return if (scatterMap != null) synchronized(scatterMap) { scatterMap.size } else map.size
   }
 
+  /** Returns an owned overlay, or null if it would not change [current]. */
+  internal fun mergeOverIfChanged(
+      base: TreePropContainer?,
+      current: TreePropContainer?,
+  ): TreePropContainer? {
+    if (base != null && base === current && isEmpty()) return null
+    val overrides = snapshotForOverlay()
+    if (base != null && base === current && current.containsOverlayEntries(overrides)) return null
+    val inherited = base?.entries()
+    if (base !== current && matchesOverlay(inherited, overrides, current)) return null
+
+    return TreePropContainer().apply {
+      if (inherited != null) putEntries(inherited)
+      for ((key, value) in overrides) putEntry(key, value)
+    }
+  }
+
+  /** Tests the merged values without constructing a destination container. */
+  internal fun matchesOverlay(base: TreePropContainer?, expected: TreePropContainer?): Boolean {
+    if (expected == null) return false
+    if (base === expected && isEmpty()) return true
+    val overrides = snapshotForOverlay()
+    return if (base === expected) expected.containsOverlayEntries(overrides)
+    else matchesOverlay(base?.entries(), overrides, expected)
+  }
+
+  /** Capture the caller's entries once; neither comparison nor copying nests container locks. */
+  private fun snapshotForOverlay(): Map<TreeProp<*>, Any?> {
+    val source = scatterMap ?: return snapshot()
+    return synchronized(source) {
+      buildMap(source.size) { source.forEach { key, value -> put(key, value) } }
+    }
+  }
+
+  private fun containsOverlayEntries(overrides: Map<TreeProp<*>, Any?>): Boolean {
+    if (overrides.size > size()) return false
+    for ((key, value) in overrides) {
+      val actual = valueOrMissing(key)
+      if (actual === MISSING || value != actual) return false
+    }
+    return true
+  }
+
+  private fun matchesOverlay(
+      inherited: Array<Any?>?,
+      overrides: Map<TreeProp<*>, Any?>,
+      expected: TreePropContainer?,
+  ): Boolean {
+    if (expected == null || !expected.containsOverlayEntries(overrides)) return false
+    var size = overrides.size
+    if (inherited != null) {
+      var i = 0
+      while (i < inherited.size) {
+        val key = inherited[i] as TreeProp<*>
+        if (!overrides.containsKey(key)) {
+          val actual = expected.valueOrMissing(key)
+          if (actual === MISSING || inherited[i + 1] != actual) return false
+          size++
+        }
+        i += 2
+      }
+    }
+    return size == expected.size()
+  }
+
   @JvmName("putAll")
   internal fun putAll(treeProps: TreePropContainer?) {
     if (treeProps == null) {
       return
     }
+    check(!isReadOnly) { "Shared row TreeProps must be copied before writing" }
     if (scatterMap == null && treeProps.scatterMap == null) {
       map.putAll(treeProps.snapshot())
     } else {
@@ -177,11 +262,24 @@ private constructor(
   operator fun set(key: Class<*>, value: Any?) = put(key, value)
 
   fun reset() {
+    check(!isReadOnly) { "Shared row TreeProps must be copied before writing" }
     val scatterMap = scatterMap
     if (scatterMap != null) {
       synchronized(scatterMap) { scatterMap.clear() }
     } else {
       map.clear()
+    }
+  }
+
+  /** Removes a framework-owned entry from a private row snapshot. */
+  @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+  fun remove(treeProp: TreeProp<*>) {
+    check(!isReadOnly) { "Shared row TreeProps must be copied before writing" }
+    val scatterMap = scatterMap
+    if (scatterMap != null) {
+      synchronized(scatterMap) { scatterMap.remove(treeProp) }
+    } else {
+      map.remove(treeProp)
     }
   }
 
@@ -239,6 +337,14 @@ private constructor(
 
     /** Stands in for [map] in a container backed by its [scatterMap]; never read or written. */
     private val UNUSED_MAP: MutableMap<TreeProp<*>, Any?> = Collections.emptyMap()
+
+    /**
+     * An empty, additive request: restores the renderer's base instead of retaining an override.
+     */
+    @get:RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    val EMPTY_ROW_TREE_PROPS: TreePropContainer by lazy {
+      TreePropContainer().also { it.isReadOnly = true }
+    }
 
     /** @return a copy of the provided TreeProps instance; returns null if source is null */
     @JvmStatic

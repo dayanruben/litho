@@ -48,6 +48,7 @@ abstract class LazyListChildGroupEventsTestCases(enableNewCollection: Boolean) {
   val lithoTestRule = LithoTestRule(
       ComponentsConfiguration.defaultInstance.copy(
           enableNewCollection = enableNewCollection,
+          enableLazyListChildGroups = true,
           enableKeyboardPullToRefresh = true,
       ),
   )
@@ -200,6 +201,7 @@ abstract class LazyListChildGroupEventsTestCases(enableNewCollection: Boolean) {
     view.rerender(Feed(feedRows = 11))
 
     assertThat(renderedRanges.size).isGreaterThan(renders)
+    assertThat(renderedRanges.last()).isEqualTo(0..(lastVisiblePosition() - 2))
   }
 
   @Test
@@ -285,6 +287,28 @@ abstract class LazyListChildGroupEventsTestCases(enableNewCollection: Boolean) {
     checkNotNull(view.list().onKeyboardRefresh).invoke()
 
     assertThat(refreshes.get()).isEqualTo(1)
+  }
+
+  @Test
+  fun onDataBound_isCalled_onACircularList() {
+    val listCalls = AtomicInteger()
+    val groupCalls = AtomicInteger()
+
+    class Owner(private val label: String) : KComponent() {
+      override fun ComponentScope.render(): Component =
+          LazyList(isCircular = true, onDataBound = { listCalls.incrementAndGet() }) {
+            childGroup(id = "group") {
+              onDataBound = { groupCalls.incrementAndGet() }
+              children(items = 0 until 3, id = { it }) { Text("$label $it") }
+            }
+          }
+    }
+
+    val view = lithoTestRule.render(widthPx = 100, heightPx = 100) { Owner(label = "a") }
+    view.rerender(Owner(label = "b"))
+    lithoTestRule.idle()
+
+    assertThat(groupCalls.get()).isPositive().isEqualTo(listCalls.get())
   }
 
   private fun TestLithoView.list(): SectionsRecyclerView = checkNotNull(lithoView.findList())

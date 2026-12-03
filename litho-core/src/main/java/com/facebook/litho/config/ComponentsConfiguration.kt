@@ -252,6 +252,19 @@ internal constructor(
     @JvmField val enableLazyListChildGroups: Boolean = false,
 
     /**
+     * Lays out a ComponentTree again when only its TreeProps change, scheduling each render against
+     * the latest root, TreeProps and size. Child groups need it as well as
+     * [enableLazyListChildGroups].
+     */
+    @JvmField val enableTreePropsRenderScheduling: Boolean = false,
+
+    /**
+     * On the new collection infra, reports `onDataRendered` after the list draws the update, as
+     * Sections does, instead of when the adapter takes it.
+     */
+    @JvmField val enableOnDataRenderedAfterDrawInNewCollection: Boolean = false,
+
+    /**
      * When true, animated values produced during the `AnimationController` frame callback are
      * published through a same-frame invalidation path (`StateUpdater.applyAnimationFrameUpdates`)
      * instead of the frame-deferred `updateHookStateSync`. When false, animation frames fall back
@@ -729,6 +742,9 @@ internal constructor(
      */
     @JvmField var enableSubtreeCaching: Boolean = false
 
+    /** When enabled, `Style.transition` animates a component that mounts its own view. */
+    @JvmField var enableStyleTransitionOnMountedView: Boolean = false
+
     /**
      * Checks each `Layout` child whose layout holds a subtree copied whole from the last pass's
      * layout cache against a fresh layout, on sizes, and the positions of every descendant that is
@@ -896,6 +912,14 @@ internal constructor(
 
     fun enableLazyListChildGroups(enabled: Boolean): Builder = apply {
       config = config.copy(enableLazyListChildGroups = enabled)
+    }
+
+    fun enableTreePropsRenderScheduling(enabled: Boolean): Builder = apply {
+      config = config.copy(enableTreePropsRenderScheduling = enabled)
+    }
+
+    fun enableOnDataRenderedAfterDrawInNewCollection(enabled: Boolean): Builder = apply {
+      config = config.copy(enableOnDataRenderedAfterDrawInNewCollection = enabled)
     }
 
     fun customLayoutHandlerProvider(provider: RunnableHandlerProvider): Builder = apply {
