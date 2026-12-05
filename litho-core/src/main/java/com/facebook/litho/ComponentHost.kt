@@ -97,6 +97,15 @@ open class ComponentHost(
   private var childDrawingOrder = IntArray(0)
   private var isChildDrawingOrderDirty = false
   private var inLayout = false
+
+  /** Crops mounted children without clipping this host's own drawing. */
+  internal var clipsMountedContentToBounds: Boolean = false
+    set(value) {
+      if (field == value) return
+      field = value
+      invalidate()
+    }
+
   /**
    * When a ViewGroup gets a child with duplicateParentState=true added to it, it forever sets a
    * flag (FLAG_NOTIFY_CHILDREN_ON_DRAWABLE_STATE_CHANGE) which makes the View crash if it ever has
@@ -855,53 +864,67 @@ open class ComponentHost(
       drawBehind?.let { it ->
         ComponentsSystrace.trace({ "mount.drawBehind" }) { it.invoke(canvas) }
       }
-      dispatchDraw.start(canvas)
-      try {
+      if (clipsMountedContentToBounds) {
+        val saveCount = canvas.save()
         try {
-          super.dispatchDraw(canvas)
-        } catch (e: LithoMetadataExceptionWrapper) {
-          val mountItemCount = mountItemCount
-          val componentNames = StringBuilder("[")
-          for (i in 0 until mountItemCount) {
-            val item = mountItems[i]
-            componentNames.append(
-                if (item != null) getRenderUnit(item).component.simpleName else "null",
-            )
-            if (i < mountItemCount - 1) {
-              componentNames.append(", ")
-            } else {
-              componentNames.append("]")
-            }
-          }
-          e.addCustomMetadata("component_names_from_mount_items", componentNames.toString())
-          throw e
+          canvas.clipRect(0, 0, width, height)
+          drawMountedContent(canvas)
+        } finally {
+          canvas.restoreToCount(saveCount)
         }
-
-        // Cover the case where the host has no child views, in which case
-        // getChildDrawingOrder() will not be called and the draw index will not
-        // be incremented. This will also cover the case where drawables must be
-        // painted after the last child view in the host.
-        if (dispatchDraw.isRunning) {
-          dispatchDraw.drawNext()
-        }
-      } finally {
-        // Always clear the interleaved-draw state, even when drawing throws, so a
-        // stale canvas cannot make drawNext() run outside of dispatchDraw().
-        dispatchDraw.end()
-      }
-
-      // Everything from mMountItems was drawn at this point. Then ViewGroup took care of drawing
-      // disappearing views, as they still added as children. Thus the only thing left to draw is
-      // disappearing drawables
-      val size = if (disappearingItems == null) 0 else requireDisappearingItems().size
-      for (index in 0 until size) {
-        val content = requireDisappearingItems()[index]?.content
-        if (content is Drawable) {
-          content.draw(canvas)
-        }
+      } else {
+        drawMountedContent(canvas)
       }
     }
     DebugDraw.draw(this, canvas)
+  }
+
+  private fun drawMountedContent(canvas: Canvas) {
+    dispatchDraw.start(canvas)
+    try {
+      try {
+        super.dispatchDraw(canvas)
+      } catch (e: LithoMetadataExceptionWrapper) {
+        val mountItemCount = mountItemCount
+        val componentNames = StringBuilder("[")
+        for (i in 0 until mountItemCount) {
+          val item = mountItems[i]
+          componentNames.append(
+              if (item != null) getRenderUnit(item).component.simpleName else "null",
+          )
+          if (i < mountItemCount - 1) {
+            componentNames.append(", ")
+          } else {
+            componentNames.append("]")
+          }
+        }
+        e.addCustomMetadata("component_names_from_mount_items", componentNames.toString())
+        throw e
+      }
+
+      // Cover the case where the host has no child views, in which case
+      // getChildDrawingOrder() will not be called and the draw index will not
+      // be incremented. This will also cover the case where drawables must be
+      // painted after the last child view in the host.
+      if (dispatchDraw.isRunning) {
+        dispatchDraw.drawNext()
+      }
+    } finally {
+      // Always clear the interleaved-draw state, even when drawing throws, so a
+      // stale canvas cannot make drawNext() run outside of dispatchDraw().
+      dispatchDraw.end()
+    }
+
+    // Everything from mMountItems was drawn at this point. Then ViewGroup took care of drawing
+    // disappearing views, as they still added as children. Thus the only thing left to draw is
+    // disappearing drawables
+    val size = if (disappearingItems == null) 0 else requireDisappearingItems().size
+    for (index in 0 until size) {
+      val content = requireDisappearingItems()[index]?.content
+      if (content is Drawable) {
+        content.draw(canvas)
+      }
+    }
   }
 
   public override fun getChildDrawingOrder(childCount: Int, i: Int): Int {

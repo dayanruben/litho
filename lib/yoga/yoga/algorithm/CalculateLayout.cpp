@@ -271,10 +271,18 @@ static void computeFlexBasisForChild(
       resolvedFlexBasis.isDefined() && yoga::isDefined(mainAxisSize);
 
   if (useResolvedFlexBasis) {
+    // A basis computed earlier in this layout may come from the item's
+    // content, if the container was first measured with no main size. Replace
+    // it once the container has an exact main size, where the items flex from
+    // their flex bases. A container sized by its content within an available
+    // size keeps it, as the item's contribution to that size.
+    const bool hasExactMainSize =
+        (isMainAxisRow ? widthMode : heightMode) == SizingMode::StretchFit;
     if (child->getLayout().computedFlexBasis.isUndefined() ||
         (child->getConfig()->isExperimentalFeatureEnabled(
              ExperimentalFeature::WebFlexBasis) &&
-         child->getLayout().computedFlexBasisGeneration != generationCount)) {
+         (hasExactMainSize ||
+          child->getLayout().computedFlexBasisGeneration != generationCount))) {
       const FloatOptional paddingAndBorder = FloatOptional(
           paddingAndBorderForAxis(child, mainAxis, direction, ownerWidth));
       child->setLayoutComputedFlexBasis(
@@ -332,8 +340,17 @@ static void computeFlexBasisForChild(
 
     // The W3C spec doesn't say anything about the 'overflow' property, but all
     // major browsers appear to implement the following logic.
-    if ((!isMainAxisRow && node->style().overflow() == Overflow::Scroll) ||
-        node->style().overflow() != Overflow::Scroll) {
+    // A row that shrinks its items to fit the space available would do so in
+    // this measure too, and its flex base size in a row is its max-content
+    // width (css-flexbox-1 §9.2, step 3E), so measure it without that space.
+    // Other items keep the space, so that text in them wraps to it.
+    const bool isRowThatShrinksToFit = isMainAxisRow &&
+        isRow(child->style().flexDirection()) && !child->hasMeasureFunc() &&
+        !child->hasErrata(Errata::StretchFlexBasis) &&
+        !child->hasErrata(Errata::FitContentRowKeepsMaxContentWidth);
+    if (!isRowThatShrinksToFit &&
+        ((!isMainAxisRow && node->style().overflow() == Overflow::Scroll) ||
+         node->style().overflow() != Overflow::Scroll)) {
       if (yoga::isUndefined(childWidth) && yoga::isDefined(width)) {
         childWidth = width;
         childWidthSizingMode = SizingMode::FitContent;
@@ -1330,10 +1347,12 @@ static FloatOptional computeAutoMinMainSize(
   if (child->style().minDimension(dimension(mainAxis)).isDefined()) {
     return FloatOptional{};
   }
-  // Per CSS §4.5: a flex item whose own `overflow` is not `visible` gets
-  // auto-min = 0 (let scroll/clip handle overflow rather than enforce a
-  // content-based minimum).
-  if (child->style().overflow() != Overflow::Visible) {
+  // Per CSS §4.5: a flex item that is a scroll container gets auto-min = 0
+  // (let scrolling handle overflow rather than enforce a content-based
+  // minimum). `overflow: clip` clips without making a scroll container
+  // (css-overflow-3 §3.1), so it keeps its content-based minimum.
+  const Overflow overflow = child->style().overflow();
+  if (overflow == Overflow::Hidden || overflow == Overflow::Scroll) {
     return FloatOptional{0.0f};
   }
 
@@ -1626,7 +1645,18 @@ static float distributeFreeSpaceSecondPass(
     const SizingMode childHeightSizingMode =
         !isMainAxisRow ? childMainSizingMode : childCrossSizingMode;
 
-    const bool isLayoutPass = performLayout && !requiresStretchLayout;
+    // A baseline-aligned item's baseline comes from the positions of its
+    // descendants, which only a layout pass sets, and the line's cross size
+    // comes from that baseline. Lay the item out even when the node is only
+    // measured, if the node is dirty: its own layout pass then follows in this
+    // layout and visits the item again. A clean node may never get one, so its
+    // items keep the layout, and the baselines, they have.
+    const bool needsLayoutForBaseline = node->isDirty() &&
+        resolveChildAlignment(node, currentLineChild) == Align::Baseline &&
+        !currentLineChild->hasBaselineFunc() &&
+        currentLineChild->getLayoutChildCount() != 0;
+    const bool isLayoutPass =
+        (performLayout && !requiresStretchLayout) || needsLayoutForBaseline;
     // Recursively call the layout algorithm for this child with the updated
     // main size.
     calculateLayoutInternal(
@@ -2016,7 +2046,8 @@ static void justifyMainAxis(
       flexLine.layout.mainDim +=
           child->dimensionWithMargin(mainAxis, availableInnerWidth);
 
-      if (isNodeBaselineLayout) {
+      if (isNodeBaselineLayout &&
+          resolveChildAlignment(node, child) == Align::Baseline) {
         // If the child is baseline aligned then the cross dimension is
         // calculated by adding maxAscent and maxDescent from the baseline.
         const float ascent = calculateBaseline(child) +
@@ -2035,7 +2066,7 @@ static void justifyMainAxis(
       } else {
         // The cross dimension is the max of the elements dimension since
         // there can only be one element in that cross dimension in the case
-        // when the items are not baseline aligned
+        // when the item is not baseline aligned
         flexLine.layout.crossDim = yoga::maxOrDefined(
             flexLine.layout.crossDim,
             child->dimensionWithMargin(crossAxis, availableInnerWidth));
@@ -2045,8 +2076,11 @@ static void justifyMainAxis(
   flexLine.layout.mainDim += trailingPaddingAndBorderMain;
 
   if (isNodeBaselineLayout) {
-    flexLine.layout.crossDim =
-        maxAscentForCurrentLine + maxDescentForCurrentLine;
+    // The line fits both its baseline-aligned items, placed on their shared
+    // baseline, and its largest other item (css-flexbox-1 §9.4, step 8).
+    flexLine.layout.crossDim = yoga::maxOrDefined(
+        flexLine.layout.crossDim,
+        maxAscentForCurrentLine + maxDescentForCurrentLine);
   }
 }
 
@@ -2440,18 +2474,39 @@ static void calculateLayoutImpl(
         bool useLegacyStretchBehaviour =
             node->hasErrata(Errata::StretchFlexBasis);
 
-        if (!useLegacyStretchBehaviour &&
-            ((yoga::isDefined(flexLine.layout.totalFlexGrowFactors) &&
-              flexLine.layout.totalFlexGrowFactors == 0) ||
-             (yoga::isDefined(node->resolveFlexGrow()) &&
-              node->resolveFlexGrow() == 0))) {
-          // If we don't have any children to flex or we can't flex the node
-          // itself, space we've used is all space we need. Root node also
-          // should be shrunk to minimum
-          availableInnerMainDim = flexLine.sizeConsumed;
-        }
+        if (!useLegacyStretchBehaviour && isMainAxisRow &&
+            sizingModeMainDim == SizingMode::FitContent &&
+            flexLine.sizeConsumed > availableInnerMainDim &&
+            !node->hasErrata(Errata::FitContentRowKeepsMaxContentWidth)) {
+          // A row sized to fit content that is wider than the space available
+          // is as wide as that space, or as its min-content width if that is
+          // larger, and its items shrink to fit (css-sizing-3 §2.1). A column
+          // keeps its content's height, as it does in browsers.
+          availableInnerMainDim = yoga::maxOrDefined(
+              availableInnerMainDim,
+              computeMinContentMainSize(
+                  node,
+                  mainAxis,
+                  ownerDirection,
+                  ownerWidth,
+                  ownerHeight,
+                  generationCount)
+                      .size -
+                  paddingAndBorderAxisMain);
+        } else {
+          if (!useLegacyStretchBehaviour &&
+              ((yoga::isDefined(flexLine.layout.totalFlexGrowFactors) &&
+                flexLine.layout.totalFlexGrowFactors == 0) ||
+               (yoga::isDefined(node->resolveFlexGrow()) &&
+                node->resolveFlexGrow() == 0))) {
+            // If we don't have any children to flex or we can't flex the node
+            // itself, space we've used is all space we need. Root node also
+            // should be shrunk to minimum
+            availableInnerMainDim = flexLine.sizeConsumed;
+          }
 
-        sizeBasedOnContent = !useLegacyStretchBehaviour;
+          sizeBasedOnContent = !useLegacyStretchBehaviour;
+        }
       }
     }
 
@@ -2998,7 +3053,10 @@ static void calculateLayoutImpl(
   // positions on wrap-reverse.
   if (performLayout && node->style().flexWrap() == Wrap::WrapReverse) {
     for (auto child : node->getLayoutChildren()) {
-      if (child->style().positionType() != PositionType::Absolute) {
+      // Skip hidden children because their measured size is NaN, and their
+      // position must stay zeroed out
+      if (child->style().display() != Display::None &&
+          child->style().positionType() != PositionType::Absolute) {
         child->setLayoutPosition(
             node->getLayout().measuredDimension(dimension(crossAxis)) -
                 child->getLayout().position(flexStartEdge(crossAxis)) -
