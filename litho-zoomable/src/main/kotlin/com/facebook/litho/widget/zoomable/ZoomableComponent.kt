@@ -39,17 +39,12 @@ import com.facebook.rendercore.primitives.LayoutBehavior
 import com.facebook.rendercore.primitives.LayoutScope
 import com.facebook.rendercore.primitives.PrimitiveLayoutResult
 import com.facebook.rendercore.primitives.ViewAllocator
-import com.facebook.rendercore.zoomable.ZoomableViewBaseController
 import kotlin.math.max
 
 @ExperimentalLithoApi
 class ZoomableComponent(
-    private val poolSize: Int = 5,
     private val zoomableTouchGestureListener: ZoomableTouchGestureListener? = null,
-    private val zoomableEventListener: ZoomableViewBaseController.Listener? = null,
     private val excludeFromIncrementalMount: Boolean = false,
-    private val enableIncrementalMountForContent: Boolean = false,
-    private val forwardScrollChanges: Boolean = true,
     private val style: Style = Style,
     private val child: () -> Component,
 ) : PrimitiveComponent() {
@@ -64,7 +59,7 @@ class ZoomableComponent(
         treeProps = context.treePropContainer,
         config =
             ComponentsConfiguration.create(context.lithoConfiguration.componentsConfig)
-                .incrementalMountEnabled(enableIncrementalMountForContent)
+                .incrementalMountEnabled(false)
                 .build(),
     )
 
@@ -83,7 +78,7 @@ class ZoomableComponent(
     return LithoPrimitive(
         layoutBehavior = ZoomableLayoutBehavior(resolveResult = resolveResult),
         mountBehavior =
-            MountBehavior(ZoomableAllocatorCache.getAllocator(poolSize, forwardScrollChanges)) {
+            MountBehavior(ZoomableAllocatorCache.allocator) {
               shouldExcludeFromIncrementalMount = excludeFromIncrementalMount
               bindToRenderTreeView(state = state) { renderTreeView }
 
@@ -97,19 +92,15 @@ class ZoomableComponent(
               }
 
               // Listener binder: re-fires only when listener deps change.
-              bind(zoomableTouchGestureListener, zoomableEventListener) { _ ->
+              bind(zoomableTouchGestureListener) { _ ->
                 zoomableTouchGestureListener.addZoomableTouchListener(
                     lithoZoomableController.zoomableTouchListener,
                 )
-                zoomableEventListener?.let { lithoZoomableController.addZoomableEventListener(it) }
 
                 onUnbind {
                   zoomableTouchGestureListener.removeZoomableTouchListener(
                       lithoZoomableController.zoomableTouchListener,
                   )
-                  zoomableEventListener?.let {
-                    lithoZoomableController.removeZoomableEventListener(it)
-                  }
                 }
               }
             },
@@ -119,31 +110,8 @@ class ZoomableComponent(
 }
 
 private object ZoomableAllocatorCache {
-  private var cachedAllocator: ViewAllocator<LithoZoomableView>? = null
-  private var cachedPoolSize: Int = -1
-  private var cachedForwardScrollChanges: Boolean = true
-
-  @Synchronized
-  fun getAllocator(
-      poolSize: Int,
-      forwardScrollChanges: Boolean,
-  ): ViewAllocator<LithoZoomableView> {
-    val current = cachedAllocator
-    if (
-        current != null &&
-            cachedPoolSize == poolSize &&
-            cachedForwardScrollChanges == forwardScrollChanges
-    ) {
-      return current
-    }
-    val newAllocator =
-        ViewAllocator(canPreallocate = true, poolSize = poolSize) { context ->
-          LithoZoomableView(context, forwardScrollChanges = forwardScrollChanges)
-        }
-    cachedPoolSize = poolSize
-    cachedForwardScrollChanges = forwardScrollChanges
-    cachedAllocator = newAllocator
-    return newAllocator
+  val allocator: ViewAllocator<LithoZoomableView> by lazy {
+    ViewAllocator(canPreallocate = true, poolSize = 5) { context -> LithoZoomableView(context) }
   }
 }
 
