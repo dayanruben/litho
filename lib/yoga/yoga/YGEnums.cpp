@@ -123,8 +123,12 @@ const char* YGErrataToString(const YGErrata value) {
       return "flex-first-pass-uses-running-totals";
     case YGErrataFitContentRowKeepsMaxContentWidth:
       return "fit-content-row-keeps-max-content-width";
+    case YGErrataPercentHeightAgainstIndefiniteOwner:
+      return "percent-height-against-indefinite-owner";
     case YGErrataFlexFromClampedFlexBasis:
       return "flex-from-clamped-flex-basis";
+    case YGErrataContentSizedPercentWidthUnresolved:
+      return "content-sized-percent-width-unresolved";
     case YGErrataAll:
       return "all";
     case YGErrataClassic:
