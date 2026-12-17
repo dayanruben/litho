@@ -91,12 +91,27 @@ YG_ENUM_DECL(
     YGFlexDirectionRowReverse)
 
 YG_ENUM_DECL(
+    YGGridAutoFlow,
+    YGGridAutoFlowRow,
+    YGGridAutoFlowRowDense,
+    YGGridAutoFlowColumn,
+    YGGridAutoFlowColumnDense)
+
+YG_ENUM_DECL(
+    YGGridAutoRepeat,
+    YGGridAutoRepeatNone,
+    YGGridAutoRepeatAutoFill,
+    YGGridAutoRepeatAutoFit)
+
+YG_ENUM_DECL(
     YGGridTrackType,
     YGGridTrackTypeAuto,
     YGGridTrackTypePoints,
     YGGridTrackTypePercent,
     YGGridTrackTypeFr,
-    YGGridTrackTypeMinmax)
+    YGGridTrackTypeMinmax,
+    YGGridTrackTypeMaxContent,
+    YGGridTrackTypeFitContent)
 
 YG_ENUM_DECL(
     YGGutter,
