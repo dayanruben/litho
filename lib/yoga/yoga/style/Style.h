@@ -207,6 +207,9 @@ class YG_EXPORT Style {
   Style::SizeLength dimension(Dimension axis) const {
     return pool_.getSize(dimensions_[yoga::to_underlying(axis)]);
   }
+  FloatOptional resolvedDimension(Dimension axis, float referenceLength) const {
+    return resolve(dimensions_[yoga::to_underlying(axis)], referenceLength);
+  }
   void setDimension(Dimension axis, Style::SizeLength value) {
     pool_.store(dimensions_[yoga::to_underlying(axis)], value);
   }
@@ -373,6 +376,12 @@ class YG_EXPORT Style {
   }
   void setMaxDimension(Dimension axis, Style::SizeLength value) {
     pool_.store(maxDimensions_[yoga::to_underlying(axis)], value);
+  }
+
+  bool hasMinOrMaxDimension(Dimension axis) const {
+    const auto index = yoga::to_underlying(axis);
+    return minDimensions_[index].isDefined() ||
+        maxDimensions_[index].isDefined();
   }
 
   FloatOptional resolvedMaxDimension(
